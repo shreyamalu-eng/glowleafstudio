@@ -8,7 +8,7 @@ const brief = { inviteCode: "INV-001", creatorName: "Riya Kapoor", campaign: "Gl
 
 describe("subjects and summary format", () => {
   it("creator subjects start with the invite id; escalation and summary use exact subjects", () => {
-    expect(creatorSubject(brief)).toBe("[INV-001] Glowleaf Creator Collaboration: Glow Serum Launch");
+    expect(creatorSubject(brief)).toBe("[INV-001] Glow Serum Launch collab with Glowleaf");
     expect(escalationSubject("INV-004")).toBe("ESCALATION [INV-004]");
     expect(SUMMARY_SUBJECT).toBe("Creator outreach summary");
   });
@@ -30,6 +30,9 @@ describe("subjects and summary format", () => {
     expect(b).toContain("15 December 2026");
     expect(b).toContain("₹10,000");
     expect(b).toMatch(/reply confirming that you agree to ₹10,000/);
+    // reads like a personal note, not a brand mailer (helps Gmail file it in Primary)
+    expect(b).not.toMatch(/Campaign:|Deliverables:|Fee:|!/);
+    expect(b).toMatch(/Thanks,\nGlowleaf Partnerships$/);
   });
 });
 

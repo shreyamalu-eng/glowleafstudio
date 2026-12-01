@@ -110,7 +110,6 @@ async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "no
     const res = await mailbox.send({
       fromName: settings.sender_display_name, to: m.to_emails, subject: m.subject, text: m.body_text,
       replyTo, messageId: rfcId, inReplyTo, references,
-      headers: m.invite_code ? { "X-Glowleaf-Invite": m.invite_code } : {},
     });
     await markAccepted(sql, m, res.messageId, res.messageId, cfg.user, replyTo);
     return "sent";
