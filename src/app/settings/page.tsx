@@ -25,7 +25,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
       count(*) filter (where direction = 'INBOUND')::int as received from email_messages`;
     return { mail, settings, dnc, logs, jobs, stats };
   }, null as any);
-  const domain = await safeDomainStatus();
+  const mailbox = await safeMailboxStatus();
 
   return (
     <>
@@ -33,25 +33,23 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
       <SetupNotice error={error} />
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
-          <CardHeader title="Email (Resend)" description="Invitations are sent from this address; each invitation gets its own reply address on the same domain." />
+          <CardHeader title="Mailbox" description="Creator emails are sent from this mailbox (SMTP) and replies are read from its inbox (IMAP). Each invitation gets its own plus-address for replies." />
           <div className="px-4 py-3">
             <KV items={[
-              ["Sender identity", <span key="e" className="font-mono">{env.emailFrom() ?? "EMAIL_FROM not set"}</span>],
-              ["Reply addresses", <span key="r" className="font-mono text-xs">{env.emailFrom() ? env.emailFrom()!.replace("@", "+<invite-token>@") : "—"}</span>],
-              ["Domain status", domain.status ? <StatusBadge key="d" status={domain.status === "verified" ? "CONNECTED" : "REAUTH_REQUIRED"} /> : <span key="d" className="text-xs">{domain.error ?? "—"}</span>],
-              ["Domain detail", <span key="dd" className="text-xs">{domain.status ? `${domain.name}: ${domain.status} · receiving ${domain.receiving ?? "?"}` : "—"}</span>],
-              ["API key", env.resendKey() ? "Configured (server only)" : "RESEND_API_KEY missing"],
-              ["Inbound webhook", <span key="w">{env.resendWebhookSecret() ? "Signature verification on" : "RESEND_WEBHOOK_SECRET missing (polling only)"} · last event {timeAgo(data?.mail?.last_webhook_at)} · {data?.mail?.webhook_events ?? 0} total</span>],
-              ["Polling fallback", <span key="p">last poll {timeAgo(data?.mail?.last_poll_at)}{data?.mail?.last_poll_error && <span className="block text-2xs text-red-700">{data.mail.last_poll_error}</span>}</span>],
+              ["Sender identity", <span key="e" className="font-mono">{env.mailUser() ?? "MAIL_USER not set"}</span>],
+              ["Reply addresses", <span key="r" className="font-mono text-xs">{env.mailUser() ? env.mailUser()!.replace("@", "+<invite-token>@") : "—"}</span>],
+              ["Login", mailbox.ok ? <StatusBadge key="l" status="CONNECTED" /> : <span key="l" className="text-xs text-red-700">{mailbox.error}</span>],
+              ["Servers", <span key="s" className="font-mono text-xs">{process.env.MAIL_SMTP_HOST || "smtp.gmail.com"} · {process.env.MAIL_IMAP_HOST || "imap.gmail.com"}</span>],
+              ["Inbox sync", <span key="p">last checked {timeAgo(data?.mail?.last_poll_at)} (every minute){data?.mail?.last_poll_error && <span className="block text-2xs text-red-700">{data.mail.last_poll_error}</span>}</span>],
             ]} />
-            {domain.status && domain.status !== "verified" && <div className="mt-3"><Notice tone="warn">Campaigns can&apos;t launch until the sender domain is verified. Add its DNS records (README → Resend).</Notice></div>}
+            {!mailbox.ok && <div className="mt-3"><Notice tone="warn">Campaigns can&apos;t launch until the mailbox login works. Set MAIL_USER and MAIL_PASSWORD (a Gmail app password) in the deployment settings.</Notice></div>}
           </div>
         </Card>
         <Card>
           <CardHeader title="Email processing" action={<SyncButton />} />
           <div className="px-4 py-3">
             <KV items={[
-              ["Emails sent", data?.stats?.sent ?? 0], ["Delivered", data?.stats?.delivered ?? 0], ["Queued / sending", data?.stats?.queued ?? 0],
+              ["Emails sent", data?.stats?.sent ?? 0], ["Queued / sending", data?.stats?.queued ?? 0],
               ["Failed / bounced", data?.stats?.failed ?? 0], ["Replies received", data?.stats?.received ?? 0],
               ["Jobs pending", `${data?.jobs?.pending ?? 0}${data?.jobs?.next_run ? ` (next ${timeAgo(data.jobs.next_run)})` : ""}`],
               ["Jobs failed", data?.jobs?.failed ?? 0],
@@ -84,13 +82,12 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
   );
 }
 
-async function safeDomainStatus(): Promise<{ name?: string; status?: string; receiving?: string; error?: string }> {
+async function safeMailboxStatus(): Promise<{ ok: boolean; error?: string }> {
   try {
-    const { senderConfig, resend } = await import("@/lib/email/resend");
-    const name = senderConfig().domain;
-    const d = (await resend.listDomains()).data.find((x) => x.name.toLowerCase() === name);
-    return d ? { name, status: d.status, receiving: d.capabilities?.receiving } : { error: `${name} is not added in Resend` };
+    const { mailbox } = await import("@/lib/email/mailbox");
+    await mailbox.verify();
+    return { ok: true };
   } catch (e) {
-    return { error: (e as Error).message };
+    return { ok: false, error: (e as Error).message };
   }
 }

@@ -2,9 +2,9 @@
 
 An AI-run creator outreach and fee negotiation desk for Glowleaf, a Mumbai D2C skincare brand.
 
-The brand manager uploads one Excel workbook, reviews the validation preview, and launches. Each invitation then gets its own email agent. The agent sends the invitation through **Resend** from `partnerships@outreach.inmykona.in` to the **exact** address in the roster. It receives the creator's real replies on that domain, interprets them with **Google Gemini**, applies deterministic fee rules, and replies in the same thread. It continues until every invitation is `CONFIRMED`, `DECLINED`, `NO_RESPONSE` or `ESCALATED`. The manager gets a separate `ESCALATION [INV-xxx]` email for each decision only they can make, and exactly one `Creator outreach summary` email at the end.
+The brand manager uploads one Excel workbook, reviews the validation preview, and launches. Each invitation then gets its own email agent. The agent sends the invitation **from the brand manager's own mailbox** (SMTP, e.g. Gmail with an app password) to the **exact** address in the roster. It reads the creator's real replies from that mailbox's inbox (IMAP), interprets them with **Google Gemini**, applies deterministic fee rules, and replies in the same thread. It continues until every invitation is `CONFIRMED`, `DECLINED`, `NO_RESPONSE` or `ESCALATED`. The manager gets a separate `ESCALATION [INV-xxx]` email for each decision only they can make, and exactly one `Creator outreach summary` email at the end.
 
-> **Nothing is simulated in the application.** There are no hardcoded or dummy recipients and no fake inbound messages. An email is marked sent only when Resend's API accepts it, and a creator is marked as having replied only when a real inbound email has been fetched from Resend. Test doubles exist **only** under `tests/` and are never imported by the app.
+> **Nothing is simulated in the application.** There are no hardcoded or dummy recipients and no fake inbound messages. An email is marked sent only when the mail server accepts it over SMTP, and a creator is marked as having replied only when a real email has been read from the inbox over IMAP. Test doubles exist **only** under `tests/` and are never imported by the app.
 
 ---
 
@@ -19,7 +19,7 @@ flowchart LR
   end
   subgraph Input
     V[Workbook parser +<br/>validator]
-    G[Resend inbound webhook<br/>+ polling fallback]
+    G[IMAP inbox sync<br/>every minute]
   end
   subgraph Context
     DB[(Postgres: roster, brief,<br/>fees, thread, history,<br/>do-not-contact)]
@@ -34,7 +34,7 @@ flowchart LR
     DRAFT[Gemini: draft reply<br/>for the decided action]
   end
   subgraph Output
-    SEND[Resend API send<br/>same thread]
+    SEND[SMTP send from your mailbox<br/>same thread]
     ESC[ESCALATION INV-xxx<br/>to manager]
     SUM[Creator outreach summary<br/>exactly once]
     HUMAN{{Manager decision<br/>human review gate}}
@@ -81,34 +81,34 @@ The fee a creator "agreed to" must appear in their own words, or be the fee alre
 |---|---|
 | UI | Next.js 15 App Router, React 19, TypeScript, Tailwind, hand-written shadcn-style components, Lucide icons |
 | Engine | Server-side TypeScript in `src/lib/engine/*`, run from Next.js route handlers on Vercel |
-| Scheduler | **Supabase Cron** (pg_cron + pg_net) POSTs `/api/cron/tick` every minute. The tick polls Resend for missed replies, runs due jobs and recovers stranded work |
-| Inbound | **Resend `email.received` webhook** to `/api/email/webhook` (Svix-signature verified). The full email is fetched with `GET /emails/receiving/{id}`, with `GET /emails/receiving` polling as a fallback |
+| Scheduler | **Supabase Cron** (pg_cron + pg_net) POSTs `/api/cron/tick` every minute. The tick reads new inbox mail, runs due jobs and recovers stranded work |
+| Inbound | **IMAP** sync of the mailbox INBOX after a UID checkpoint (UIDVALIDITY-aware). Only mail that matches an invitation is stored, so unrelated personal mail never enters the database |
 | Queue | `scheduled_jobs` table: `FOR UPDATE SKIP LOCKED` claiming, dedupe keys, exponential backoff, stale-lock reclaim |
 | Concurrency | Per-invitation lease, so the agent turn, the send and the cutoff for one invitation never overlap. Different invitations run in parallel |
 | Data | Supabase Postgres via `DATABASE_URL` (transaction pooler), with RLS on every table. API keys exist only in server env |
 | Storage | Original workbooks go to a private Supabase Storage bucket, `workbooks` |
-| Email | Resend REST API. Each send carries an `Idempotency-Key`, so a retry after a crash can never duplicate an email, plus `In-Reply-To`/`References` threading headers and a per-invitation `Reply-To` |
+| Email | **SMTP** from the user's own mailbox (nodemailer; Gmail by default, any provider via `MAIL_SMTP_HOST`). Each email has a stable Message-ID: after a crash, the Sent folder is checked over IMAP before any resend, so duplicates can't happen. `In-Reply-To`/`References` threading and a per-invitation `Reply-To` plus-address |
 | AI | Gemini REST API (`gemini-3.8-flash` by default, low thinking level). Structured JSON output via `responseSchema`, re-validated server-side with zod |
 
-**Why route handlers rather than Edge Functions?** The engine is one TypeScript codebase, shared by the UI's "launch" and "check inbox" actions, the cron tick and the Resend webhook. Running it in Node route handlers avoids keeping two copies of the business rules in Node and Deno. Supabase still drives it (Cron), and all state is in Postgres, so nothing depends on a developer machine or an open browser. A restart loses nothing.
+**Why route handlers rather than Edge Functions?** The engine is one TypeScript codebase, shared by the UI's "launch" and "check inbox" actions, the cron tick and the admin setup endpoint. Running it in Node route handlers avoids keeping two copies of the business rules in Node and Deno. Supabase still drives it (Cron), and all state is in Postgres, so nothing depends on a developer machine or an open browser. A restart loses nothing.
 
 ### Threading and matching
 
 - Every creator email uses the same subject, `[INV-001] Glowleaf Creator Collaboration: <campaign>`, so it always starts with the invite ID. Follow-ups set `In-Reply-To` to the creator's latest Message-ID, plus a `References` chain, so mail clients thread the conversation.
-- Each invitation has a unique **reply address**, `partnerships+<16-hex-token>@outreach.inmykona.in`, set as `Reply-To`. When a creator hits Reply, the recipient address alone identifies the invitation, even when the same creator is in several campaigns.
+- Each invitation has a unique **reply address** using plus-addressing on your own mailbox, `you+<16-hex-token>@yourdomain`, set as `Reply-To`. Plus-addresses arrive in the same inbox. When a creator hits Reply, the recipient address alone identifies the invitation, even when the same creator is in several campaigns.
 - Matching order for an inbound email: the reply token in a recipient address, then `In-Reply-To`/`References` against Message-IDs we sent, then the `[INV-xxx]` in the subject combined with the **exact sender address** within live campaigns. It is never matched by name.
-- Mail from anyone other than the roster address is recorded but never acted on. Duplicates are de-duplicated by the Resend email ID (unique key) and by a hash of the message body.
+- Mail from anyone other than the roster address is never acted on. Duplicates are de-duplicated by the IMAP message key (unique) and by a hash of the message body.
 
 ### Delivery states
 
-Outbound: `QUEUED → SENDING → ACCEPTED` (Resend accepted it) / `FAILED` (retried with backoff) / `BOUNCED` (from an `email.bounced`/`email.failed` webhook, which escalates the invitation) / `CANCELLED` (a guard blocked it at send time). `delivery_status` records `delivered`, `delivery_delayed` and similar from webhooks. Before every send the engine re-checks the invitation status, the do-not-contact list, the campaign state, whether a reminder still applies, and that the recipient **equals the roster address**.
+Outbound: `QUEUED → SENDING → ACCEPTED` (the SMTP server accepted it) / `FAILED` (retried with backoff) / `BOUNCED` (a mailer-daemon bounce arrived in the thread, which escalates the invitation) / `CANCELLED` (a guard blocked it at send time). Before every send the engine re-checks the invitation status, the do-not-contact list, the campaign state, whether a reminder still applies, and that the recipient **equals the roster address**.
 
 ---
 
 ## 3. Setup
 
 ### Prerequisites
-Node 20+, a Supabase project, a Resend account with a domain you control, a Gemini API key, and a Vercel account.
+Node 20+, a Supabase project, a mailbox with SMTP/IMAP access (e.g. Gmail with an app password), a Gemini API key, and a Vercel account.
 
 ### 3.1 Supabase
 1. Create a project. Copy the **Project URL**, **anon key** and **service role key** (Settings → API), and the **Transaction pooler** connection string (Connect → port 6543). That string is your `DATABASE_URL`.
@@ -125,14 +125,14 @@ Node 20+, a Supabase project, a Resend account with a domain you control, a Gemi
    This creates the schema, the RLS policies, the every-minute cron job and the private `workbooks` bucket. If you ran it before enabling pg_cron, rerun `supabase/migrations/20261201000100_cron.sql` in the SQL editor.
 5. Optional: if you want a sign-in gate, enable Email (magic link) auth and set `REQUIRE_AUTH=true`. It is off by default, so the evaluation link opens without a login wall.
 
-### 3.2 Resend (email)
-1. Create an API key with full access.
-2. Add the sending domain with **receiving enabled**. For this project it is already created as `outreach.inmykona.in` (region ap-northeast-1).
-3. Add its DNS records at the DNS provider for `inmykona.in` (see `DNS_RECORDS_outreach.inmykona.in.md`): DKIM TXT, SPF MX + TXT, return-path CNAME, and the **receiving MX** on `outreach`. Using a subdomain keeps your existing `@inmykona.in` mailbox untouched.
-4. Once the domain shows **verified**, create a webhook to `https://YOUR-APP.vercel.app/api/email/webhook` for `email.received`, `email.delivered`, `email.bounced`, `email.failed`, `email.complained` and `email.delivery_delayed`. Copy its signing secret (`whsec_…`) into `RESEND_WEBHOOK_SECRET`.
-5. Set `EMAIL_FROM=partnerships@outreach.inmykona.in`.
+### 3.2 Mailbox (email)
+The app sends from, and reads replies in, one real mailbox. For Gmail or Google Workspace (including school accounts):
+1. Turn on **2-Step Verification** for the account.
+2. Create an **app password** at https://myaccount.google.com/apppasswords. It's 16 letters; spaces don't matter.
+3. Make sure IMAP is allowed. It's on by default for Gmail; Workspace admins can disable it.
+4. Set `MAIL_USER` (the address) and `MAIL_PASSWORD` (the app password).
 
-Launching is refused, and nothing is sent, until the domain is verified.
+For other providers, also set `MAIL_SMTP_HOST`/`MAIL_SMTP_PORT` and `MAIL_IMAP_HOST`/`MAIL_IMAP_PORT`. Launching is refused, and nothing is sent, until the SMTP login works.
 
 ### 3.3 Gemini (AI)
 Create a key in Google AI Studio and set `GEMINI_API_KEY`. The default model is `gemini-3.8-flash` (`gemini-2.5-flash` is no longer available to new keys). Change it with `GEMINI_MODEL`.
@@ -148,15 +148,18 @@ openssl rand -base64 32
 npm install
 npm run dev
 ```
-Open http://localhost:3000. **Settings** shows the Resend domain status, webhook and polling health, and the AI model.
+Open http://localhost:3000. **Settings** shows the mailbox login, inbox sync health and the AI model.
 
 If your machine reaches the internet through a proxy, Node's built-in `fetch` ignores it unless you run with `NODE_USE_ENV_PROXY=1`.
 
 ### 3.6 Deploy to Vercel
 1. Push this repo to GitHub and import it in Vercel (framework: Next.js).
 2. Add every variable from `.env.example` to the project's environment variables, with `APP_URL` set to the production URL.
-3. Deploy. Make sure the Vault `app_url` secret matches the deployed URL, and point the Resend webhook at `/api/email/webhook`.
-4. Open `/api/health`. It should report `database: ok`, `email: resend (...)`, `ai: gemini (...)` and `cron: configured`.
+3. Deploy, then run the one-click database setup, which applies the migrations and stores the scheduler's Vault secrets:
+   ```bash
+   curl -X POST https://YOUR-APP.vercel.app/api/admin/setup -H "Authorization: Bearer $CRON_SECRET"
+   ```
+4. Open `/api/health`. It should report `database: ok`, `mailbox: configured (...)`, `ai: gemini (...)` and `cron: configured`.
 
 ---
 
@@ -178,12 +181,12 @@ If your machine reaches the internet through a proxy, Node's built-in `fetch` ig
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/campaigns` | multipart `file` (.xlsx/.xls). Returns `201` with the preview, or `422` with `errors[]` (sheet, row, field, message). Add the field or query `launch=true` to launch immediately when the workbook is valid |
-| `POST` | `/api/campaigns/:id/launch` | Launch a validated campaign (`409` if invalid, already launched, or the sender domain isn't verified) |
+| `POST` | `/api/campaigns/:id/launch` | Launch a validated campaign (`409` if invalid, already launched, or the mailbox login fails) |
 | `GET` | `/api/campaigns/:id` | Campaign, invitations with status and fees, and the summary |
 | `GET` | `/api/campaigns/:id/summary` | `text/plain` summary lines (`X-Summary-Final: true` once sent) |
 | `POST` | `/api/escalations/:id/decision` | `{decision: APPROVE_TERMS \| REJECT_TERMS_CONTINUE \| CLOSE_DECLINED \| HANDLED_OFFLINE, notes}` |
 | `POST` | `/api/cron/tick` | Engine tick (requires `Authorization: Bearer $CRON_SECRET`) |
-| `POST` | `/api/email/webhook` | Resend webhook (Svix signature required) |
+| `POST` | `/api/admin/setup` | One-click database setup: migrations, Vault secrets, status report (requires `Authorization: Bearer $CRON_SECRET`) |
 | `GET` | `/api/health` | Configuration and connectivity status |
 
 ---
@@ -199,7 +202,7 @@ TEST_DATABASE_URL=postgres://user:pass@localhost:5432/scratch npm test
 ```
 **Warning:** the integration tests drop and recreate the `public` schema, so point them at a throwaway database.
 
-The integration tests run the **real engine and schema** on PostgreSQL 16. Only the Resend HTTP API and the Gemini call are replaced, by an in-memory Resend stand-in and a deterministic classifier (`tests/support/*`).
+The integration tests run the **real engine and schema** on PostgreSQL 16. Only the SMTP/IMAP mailbox and the Gemini call are replaced, by an in-memory mailbox and a deterministic classifier (`tests/support/*`). Raw-email parsing is unit-tested with the real `mailparser`.
 
 **Live AI test, no mocks.** This sends the spec scenarios to the real Gemini API and checks the rules-engine outcome:
 ```bash
@@ -217,21 +220,21 @@ GEMINI_API_KEY=... npx vitest run tests/live
 | 18, 22 | Duplicate email / duplicate notification (history replay) | integration |
 | 19 | Late reply after close: recorded, no response | integration |
 | 20 | Simultaneous replies; three workers ticking at once (no double send or process) | integration |
-| 21 | Email provider outage → nothing marked sent → resumes when the API recovers; launch refused while the domain is unverified | integration |
+| 21 | Mail server outage → nothing marked sent → resumes when it recovers; launch refused while the mailbox login fails | integration |
 | 23 | Crash recovery: stale `RUNNING` job reclaimed, `SENDING` message reconciled | integration |
 | 24–25 | Summary sent exactly once, one line per invitation, to every manager | integration |
-| — | Reply matching without the reply address (In-Reply-To, then INV + exact sender); stranger quoting an invite ID ignored; bounce webhook → escalation; Svix signature verification | integration + unit |
+| — | Reply matching without the reply address (In-Reply-To, then INV + exact sender); stranger quoting an invite ID ignored and not stored; mailer-daemon bounce → escalation; IMAP replay de-duplicated | integration + unit |
 | — | Cutoff vs. in-flight send race; AI outage → escalation; manager approve → creator confirms; DB rejects fee above cap / illegal transitions; prompt injection can't lift the cap; 5,000 randomised decisions never exceed max | unit + integration |
 
 ### Live email acceptance test (real email, nothing mocked)
-1. Deploy, verify the Resend domain, create the webhook, and confirm `/api/health`.
+1. Deploy, set `MAIL_USER`/`MAIL_PASSWORD`, run `/api/admin/setup`, and confirm `/api/health`.
 2. Build a workbook whose creator emails are **inboxes you control** (2–3 first, then 12–15).
 3. Run:
    ```bash
    node scripts/live-test.mjs https://YOUR-APP.vercel.app workbook.xlsx --launch
    ```
    Or use the UI.
-4. Reply from each creator inbox **to the invitation email** (Reply goes to its `partnerships+…@outreach.inmykona.in` address). Try: accept; "could you do 13k?" then "yes"; "my rate is 18k" then "ok 15k" or "need 18k"; "interested"; exclusivity; "please don't email me again"; and leave one unanswered.
+4. Reply from each creator inbox **to the invitation email** (Reply goes to its `you+…@yourdomain` plus-address, which lands in your inbox). Try: accept; "could you do 13k?" then "yes"; "my rate is 18k" then "ok 15k" or "need 18k"; "interested"; exclusivity; "please don't email me again"; and leave one unanswered.
 5. Watch the script or the tracker. Check each creator's thread, the `ESCALATION [INV-xxx]` emails at the manager address, and the single `Creator outreach summary`.
 
 ---
@@ -243,15 +246,15 @@ GEMINI_API_KEY=... npx vitest run tests/live
 | Schema, RLS, constraints, state-machine trigger, migrations | ✅ | ✅ applied to Postgres 16; constraint tests | Supabase-only parts (pg_cron, Vault, Storage bucket) are skipped on plain Postgres and **not yet run on the live Supabase project** |
 | Workbook parsing and validation | ✅ | ✅ unit + HTTP (`curl`) | Accepts the provided template unchanged |
 | Rules engine and AI guardrails | ✅ | ✅ unit + integration | |
-| Engine: queue, reminders, cutoff, escalations, summary, recovery | ✅ | ✅ integration on Postgres (Resend and Gemini replaced by test doubles) | |
+| Engine: queue, reminders, cutoff, escalations, summary, recovery | ✅ | ✅ integration on Postgres (mailbox and Gemini replaced by test doubles) | |
 | Gemini classification and drafting | ✅ | ✅ **live**: 13/13 scenario tests against the real API (A–E, vague, exclusivity, ad rights, opt-out, decline, prompt injection; AI drafts pass the guardrails) | Latency varies 3–37 s per call on Google's side; processing runs in retried background jobs |
-| Resend sending, receiving, webhook, delivery events | ✅ | ⚠️ API key and domain creation verified live. **Sending and receiving await DNS verification** of `outreach.inmykona.in` | Run the live acceptance test once the domain is verified |
+| Mailbox sending (SMTP) and reading (IMAP) | ✅ | ⚠️ Raw-email parsing unit-tested; engine integration-tested with a mailbox stand-in. **Not yet run against the real mailbox** (needs the app password in the deployment) | Run the live acceptance test after setting `MAIL_PASSWORD` |
 | UI (Overview, Campaigns, Escalations, Settings) | ✅ | ✅ production build + screenshots; renders safely with no backend | |
 | Supabase Auth sign-in | ✅ optional | ⚠️ not exercised | Off by default (`REQUIRE_AUTH`) |
 | Vercel deployment | — | ⚠️ not deployed yet | Follow §3.6 |
 
 ### Security notes
-- All credentials are server-side environment variables. The browser never sees the service key, the Resend key or the Gemini key.
-- The cron endpoint requires a bearer secret. The Resend webhook requires a valid Svix signature with a 5-minute timestamp tolerance.
+- All credentials are server-side environment variables. The browser never sees the database URL, the mailbox app password or the Gemini key.
+- The cron and admin-setup endpoints require a bearer secret. Database errors are never echoed on public pages.
 - Creator email content is untrusted. It is isolated in tags for the model, its classification is schema-validated server-side, fees are checked against the creator's own text, and drafts are validated before sending.
 - The dashboard is public by default (a requirement for the evaluation link). Set `REQUIRE_AUTH=true` after evaluation.

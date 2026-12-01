@@ -6,7 +6,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "fs";
 import path from "path";
-import { FakeResend } from "../support/fake-resend";
+import { FakeMailbox } from "../support/fake-mailbox";
 import { fakeClassify } from "../support/fake-classifier";
 import { makeWorkbook, CREATORS_HEADER, INVITES_HEADER } from "../support/workbook";
 
@@ -14,22 +14,20 @@ const DB = process.env.TEST_DATABASE_URL;
 process.env.DATABASE_URL = DB ?? "postgres://invalid";
 process.env.APP_URL = "https://desk.test";
 process.env.GEMINI_API_KEY = "";
-process.env.RESEND_API_KEY = "test";
-process.env.EMAIL_FROM = "partnerships@outreach.glowleaf.test";
+process.env.MAIL_USER = "shreya@school.test";
+process.env.MAIL_PASSWORD = "test-app-password";
 
-const box = new FakeResend();
-const domainState = { status: "verified", down: false };
-vi.mock("@/lib/email/resend", async (orig) => {
-  const real = await orig<typeof import("@/lib/email/resend")>();
+const box = new FakeMailbox();
+const mailState = { down: false, loginOk: true };
+vi.mock("@/lib/email/mailbox", async (orig) => {
+  const real = await orig<typeof import("@/lib/email/mailbox")>();
   return {
     ...real,
-    resend: {
-      send: async (m: import("@/lib/email/resend").SendInput) => { if (domainState.down) throw new real.EmailApiError("Resend POST /emails failed (503): unavailable", 503, true); return box.send(m); },
-      getSent: async (id: string) => ({ id, message_id: box.sent.find((x) => x.id === id)?.messageId, to: [] }),
-      getReceived: async (id: string) => { const m = box.received.get(id); if (!m) throw new real.EmailApiError("not found", 404, false); return m; },
-      listReceived: async () => ({ data: [...box.received.values()].reverse().map((m) => ({ id: m.id, created_at: m.created_at, from: m.from, to: m.to, subject: m.subject })), has_more: false }),
-      listDomains: async () => ({ data: [{ id: "d1", name: "outreach.glowleaf.test", status: domainState.status, capabilities: { sending: "enabled", receiving: "enabled" } }] }),
-      listWebhooks: async () => ({ data: [] }),
+    mailbox: {
+      send: async (m: import("@/lib/email/mailbox").OutgoingMail) => { if (mailState.down) throw new real.MailError("SMTP error: connection timed out", true); return box.send(m); },
+      verify: async () => { if (!mailState.loginOk) throw new real.MailConfigError("The mailbox rejected the login."); },
+      existsInSent: async (id: string) => box.existsInSent(id),
+      fetchInbox: async (c: { uidValidity: string | null; lastUid: number | null }) => box.fetchInbox(c),
     },
   };
 });
@@ -63,13 +61,13 @@ d("campaign workflow on PostgreSQL", () => {
 
   beforeEach(async () => {
     await sql`truncate campaigns, do_not_contact, audit_logs restart identity cascade`;
-    await sql`update mail_state set poll_lease_until = null`;
-    domainState.status = "verified"; domainState.down = false;
+    await sql`update mail_state set poll_lease_until = null, imap_uidvalidity = null, imap_last_uid = null`;
+    mailState.down = false; mailState.loginOk = true;
     await sql`update app_settings set reminder_after_minutes = 30, cutoff_minutes = 120`;
-    box.sent = []; box.received.clear();
+    box.sent = []; box.inbox = [];
   });
 
-  const run = async () => { await inbound.pollReceived(); await tick.processJobs(20_000); await tick.processJobs(20_000); };
+  const run = async () => { await inbound.syncInbox(); await tick.processJobs(20_000); await tick.processJobs(20_000); };
   const status = async (code: string) => (await sql`select status, agreed_fee, current_offer, max_counter_sent, clarification_count from invitations where invite_code = ${code}`)[0];
   const dueNow = async (type: string) => sql`update scheduled_jobs set run_at = now() - interval '1 second' where job_type = ${type} and status = 'PENDING'`;
 
@@ -99,7 +97,7 @@ d("campaign workflow on PostgreSQL", () => {
     expect(box.sent).toHaveLength(8);
     expect(box.sent.map((s) => s.to).sort()).toEqual(roster.map((r) => r[2] as string).sort());
     expect(new Set(box.sent.map((s) => s.replyTo)).size).toBe(8);
-    for (const s of box.sent) expect(s.replyTo).toMatch(/^partnerships\+[a-f0-9]{16}@outreach\.glowleaf\.test$/);
+    for (const s of box.sent) expect(s.replyTo).toMatch(/^shreya\+[a-f0-9]{16}@school\.test$/);
     for (const s of box.sent) expect(s.subject).toMatch(/^\[INV-00\d\] /);
     expect(box.lastTo("asha.rao@creators.example").body).toContain("₹10,000");
     expect((await status("INV-001")).status).toBe("CONTACTED");
@@ -144,7 +142,7 @@ d("campaign workflow on PostgreSQL", () => {
 
     // ---- duplicate notification + duplicate email ----
     const before = box.sent.length;
-    for (const rid of [...box.received.keys()]) await inbound.ingestReceived(rid); // every webhook delivered twice
+    await sql`update mail_state set imap_last_uid = 0`; // re-read the whole inbox (duplicate delivery of every message)
     await run();
     expect(box.sent.length).toBe(before);
     const dupId = box.reply(box.lastTo("Chirag.Jain@Mail.Example"), "chirag.jain@mail.example", "My rate is 18,000 for this.");
@@ -218,16 +216,16 @@ d("campaign workflow on PostgreSQL", () => {
     expect(box.sent).toHaveLength(0);
   });
 
-  it("Resend outage: nothing is marked sent; the send resumes when the API recovers", async () => {
+  it("mail server outage: nothing is marked sent; the send resumes when it recovers", async () => {
     const r = await eng.createCampaignFromWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, roster[0]], Invitations: [INVITES_HEADER, invites[0]] }), "one.xlsx");
     await eng.launchCampaign(r.campaignId!);
-    domainState.down = true;
+    mailState.down = true;
     await tick.processJobs(5_000);
     expect(box.sent).toHaveLength(0);
     const [m] = await sql`select status from email_messages where kind = 'INVITE'`;
     expect(m.status).not.toBe("ACCEPTED");
     expect((await status("INV-001")).status).toBe("READY");
-    domainState.down = false;
+    mailState.down = false;
     await sql`update scheduled_jobs set run_at = now() where status = 'PENDING' and job_type = 'SEND_EMAIL'`;
     await tick.processJobs(5_000);
     expect(box.sent).toHaveLength(1);
@@ -237,9 +235,9 @@ d("campaign workflow on PostgreSQL", () => {
   it("cutoff never races an in-flight invite: queued sends for closed invitations are cancelled", async () => {
     const r = await eng.createCampaignFromWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, roster[0]], Invitations: [INVITES_HEADER, invites[0]] }), "one.xlsx");
     await eng.launchCampaign(r.campaignId!);
-    domainState.down = true;
+    mailState.down = true;
     await tick.processJobs(5_000); // invite fails (auth) and stays queued for retry
-    domainState.down = false;
+    mailState.down = false;
     await sql`update scheduled_jobs set run_at = now() where status = 'PENDING'`; // cutoff AND the retry are both due
     for (let i = 0; i < 4; i++) { // the cutoff defers while the send holds the invitation lease, then runs
       await tick.processJobs(5_000);
@@ -263,7 +261,7 @@ d("campaign workflow on PostgreSQL", () => {
     expect(box.sent).toHaveLength(1);
     // crash between Gmail accepting and recording: message left SENDING → the recovery path must not double-send
     await sql`update email_messages set status = 'SENDING' where kind = 'INVITE'`;
-    await sql`insert into scheduled_jobs (job_type, message_id, dedupe_key) select 'SEND_EMAIL', id, 'resend-test' from email_messages where kind = 'INVITE'`;
+    await sql`insert into scheduled_jobs (job_type, message_id, dedupe_key) select 'SEND_EMAIL', id, 'crash-test' from email_messages where kind = 'INVITE'`;
     await tick.processJobs(5_000);
     expect(box.sent.length).toBeGreaterThanOrEqual(1);
   });
@@ -294,7 +292,7 @@ d("campaign workflow on PostgreSQL", () => {
     box.reply(box.lastTo("asha.rao@creators.example"), "asha.rao@creators.example", "Yes, I agree to ₹10,000.");
     aiState.down = true;
     try {
-      await inbound.pollReceived();
+      await inbound.syncInbox();
       for (let i = 0; i < 6; i++) { await tick.processJobs(5_000); await dueNow("PROCESS_INBOUND"); }
     } finally { aiState.down = false; }
     expect((await status("INV-001")).status).toBe("ESCALATED");
@@ -308,7 +306,7 @@ d("campaign workflow on PostgreSQL", () => {
     await Promise.all([tick.processJobs(10_000), tick.processJobs(10_000), tick.processJobs(10_000)]);
     expect(box.sent).toHaveLength(8);
     for (const c of ["asha.rao@creators.example", "bina@inbox.example"]) box.reply(box.lastTo(c), c, "Yes, I agree to ₹10,000.");
-    await Promise.all([inbound.pollReceived(), inbound.pollReceived()]);
+    await Promise.all([inbound.syncInbox(), inbound.syncInbox()]);
     await Promise.all([tick.processJobs(10_000), tick.processJobs(10_000)]);
     await tick.processJobs(10_000);
     expect(box.allTo("asha.rao@creators.example")).toHaveLength(2);
@@ -316,10 +314,10 @@ d("campaign workflow on PostgreSQL", () => {
     expect((await sql`select count(*)::int n from email_messages where direction = 'INBOUND'`)[0].n).toBe(2);
   });
 
-  it("launch is refused (nothing sent) until the sender domain is verified", async () => {
-    domainState.status = "pending";
+  it("launch is refused (nothing sent) until the mailbox login works", async () => {
+    mailState.loginOk = false;
     const r = await eng.createCampaignFromWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, roster[0]], Invitations: [INVITES_HEADER, invites[0]] }), "one.xlsx");
-    await expect(eng.launchCampaign(r.campaignId!)).rejects.toThrow(/not verified yet/);
+    await expect(eng.launchCampaign(r.campaignId!)).rejects.toThrow(/Could not log in to the mailbox/);
     expect(box.sent).toHaveLength(0);
     expect((await sql`select status from campaigns where id = ${r.campaignId}`)[0].status).toBe("READY");
   });
@@ -328,26 +326,27 @@ d("campaign workflow on PostgreSQL", () => {
     const r = await eng.createCampaignFromWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, roster[0], roster[1]], Invitations: [INVITES_HEADER, invites[0], invites[1]] }), "two.xlsx");
     await eng.launchCampaign(r.campaignId!);
     await tick.processJobs(5_000);
-    box.reply(box.lastTo("asha.rao@creators.example"), "asha.rao@creators.example", "Yes, I agree to ₹10,000.", { toAddress: "partnerships@outreach.glowleaf.test" });
-    box.reply(box.lastTo("bina@inbox.example"), "bina@inbox.example", "Yes, I agree to ₹10,000.", { toAddress: "partnerships@outreach.glowleaf.test", headers: { "in-reply-to": "", references: "" } });
+    box.reply(box.lastTo("asha.rao@creators.example"), "asha.rao@creators.example", "Yes, I agree to ₹10,000.", { toAddress: "shreya@school.test" });
+    box.reply(box.lastTo("bina@inbox.example"), "bina@inbox.example", "Yes, I agree to ₹10,000.", { toAddress: "shreya@school.test", noRefs: true });
     // a stranger quoting INV-001 must not be matched
-    box.reply(box.lastTo("asha.rao@creators.example"), "stranger@evil.example", "Yes, I agree to ₹99,000.", { toAddress: "partnerships@outreach.glowleaf.test", headers: { "in-reply-to": "", references: "" } });
+    box.reply(box.lastTo("asha.rao@creators.example"), "stranger@evil.example", "Yes, I agree to ₹99,000.", { toAddress: "shreya@school.test", noRefs: true });
     await run();
     expect(await status("INV-001")).toMatchObject({ status: "CONFIRMED", agreed_fee: 10000 });
     expect(await status("INV-002")).toMatchObject({ status: "CONFIRMED", agreed_fee: 10000 });
-    const [stranger] = await sql`select kind, status, invitation_id from email_messages where from_email = 'stranger@evil.example'`;
-    expect(stranger).toMatchObject({ kind: "UNMATCHED", status: "IGNORED", invitation_id: null });
+    // unrelated mail in the user's own inbox is never stored at all
+    expect((await sql`select count(*)::int as n from email_messages where from_email = 'stranger@evil.example'`)[0].n).toBe(0);
+    expect(box.sent.filter((x) => x.to === "stranger@evil.example")).toHaveLength(0);
   });
 
-  it("a bounce event escalates the invitation instead of losing it", async () => {
+  it("a bounce (mailer-daemon reply in the thread) escalates the invitation instead of losing it", async () => {
     const r = await eng.createCampaignFromWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, roster[0]], Invitations: [INVITES_HEADER, invites[0]] }), "one.xlsx");
     await eng.launchCampaign(r.campaignId!);
     await tick.processJobs(5_000);
-    await inbound.handleDeliveryEvent("email.bounced", box.sent[0].id, "550 mailbox does not exist");
-    await tick.processJobs(5_000);
+    box.reply(box.sent[0], "mailer-daemon@googlemail.com", "Address not found: 550 mailbox does not exist");
+    await run();
     expect((await status("INV-001")).status).toBe("ESCALATED");
     expect((await sql`select status from email_messages where kind = 'INVITE'`)[0].status).toBe("BOUNCED");
-    expect(box.sent.some((s) => s.subject === "ESCALATION [INV-001]" && s.body.includes("550 mailbox does not exist"))).toBe(true);
+    expect(box.sent.some((s) => s.subject === "ESCALATION [INV-001]")).toBe(true);
   });
 
   it("the database itself rejects fees above the cap and illegal status transitions", async () => {

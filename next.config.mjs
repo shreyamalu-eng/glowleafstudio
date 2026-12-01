@@ -1,6 +1,8 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  serverExternalPackages: ["postgres"],
+  serverExternalPackages: ["postgres", "imapflow", "nodemailer", "mailparser"],
+  // Ship the SQL migrations with the setup endpoint so it can apply them.
+  outputFileTracingIncludes: { "/api/admin/setup": ["./supabase/migrations/*.sql"] },
   poweredByHeader: false,
   async headers() {
     return [{ source: "/(.*)", headers: [

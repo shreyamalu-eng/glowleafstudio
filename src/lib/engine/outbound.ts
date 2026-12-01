@@ -1,7 +1,7 @@
 import "server-only";
 import { db } from "@/lib/db";
 import { env } from "@/lib/env";
-import { EmailApiError, EmailConfigError, replyAddressFor, resend, senderConfig } from "@/lib/email/resend";
+import { MailConfigError, MailError, mailbox, mailConfig, replyAddressFor } from "@/lib/email/mailbox";
 import { acquireLease, audit, enqueue, getSettings, InvitationBusy, releaseLease } from "./queue";
 import { createEscalation } from "./escalations";
 import { isTerminal, type InvitationStatus } from "@/lib/negotiation/types";
@@ -27,7 +27,7 @@ export async function queueCreatorEmail(sql: Sql, inv: { id: string; campaign_id
 
 export class SendBlocked extends Error {}
 
-/** Sends one queued message via the Resend API. Idempotent: safe to call repeatedly for the same message. */
+/** Sends one queued message from the connected mailbox (SMTP). Idempotent: safe to call repeatedly for the same message. */
 export async function sendQueuedMessage(messageId: string): Promise<"sent" | "cancelled" | "noop"> {
   const sql = db();
   // Creator emails hold the invitation lease for the whole guard → send → record sequence, so a concurrent
@@ -75,8 +75,17 @@ async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "no
     if (m.kind === "REMINDER" && m.inv_status !== "CONTACTED") return cancel(`Reminder no longer applicable (status ${m.inv_status})`);
   }
 
-  const sender = senderConfig(); // throws EmailConfigError (retried) if not configured
+  const cfg = mailConfig(); // throws MailConfigError (retried) if not configured
   const settings = await getSettings();
+
+  // ---- crash recovery: a previous attempt may have reached the server before we recorded it ----
+  if (m.status === "SENDING" && m.rfc_message_id) {
+    const already = await mailbox.existsInSent(m.rfc_message_id).catch(() => false);
+    if (already) {
+      await markAccepted(sql, m, m.rfc_message_id, m.rfc_message_id, cfg.user, cfg.user);
+      return "sent";
+    }
+  }
 
   // ---- threading: reply to the creator's latest message (or our previous one) ----
   let inReplyTo: string | null = null;
@@ -91,30 +100,23 @@ async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "no
       references = [...new Set([ids[0], ...ids.slice(-9)])].join(" ");
     }
   }
-  const replyTo = isCreatorMail && m.reply_token ? replyAddressFor(m.reply_token) : sender.from;
+  const replyTo = isCreatorMail && m.reply_token ? replyAddressFor(cfg.user, m.reply_token) : cfg.user;
+  // Our own Message-ID, kept stable across retries so a duplicate can be detected in the Sent folder.
+  const rfcId = m.rfc_message_id ?? `<${crypto.randomUUID()}.glowleaf@${cfg.user.split("@")[1]}>`;
 
-  await sql`update email_messages set status = 'SENDING', attempts = attempts + 1, from_email = ${sender.from},
+  await sql`update email_messages set status = 'SENDING', attempts = attempts + 1, rfc_message_id = ${rfcId}, from_email = ${cfg.user},
     in_reply_to = ${inReplyTo}, references_header = ${references} where id = ${messageId}`;
   try {
-    // The idempotency key is stable per message, so a retry after a crash returns the same email instead of a duplicate.
-    const res = await resend.send({
-      from: `${settings.sender_display_name.replace(/["<>]/g, "")} <${sender.from}>`,
-      to: m.to_emails, subject: m.subject, text: m.body_text, replyTo, inReplyTo, references,
-      idempotencyKey: `glowleaf-msg-${messageId}`,
+    const res = await mailbox.send({
+      fromName: settings.sender_display_name, to: m.to_emails, subject: m.subject, text: m.body_text,
+      replyTo, messageId: rfcId, inReplyTo, references,
       headers: m.invite_code ? { "X-Glowleaf-Invite": m.invite_code } : {},
-      tags: [{ name: "kind", value: String(m.kind).toLowerCase() }],
     });
-    // Read back the RFC Message-ID Resend assigned, so creators' In-Reply-To headers can be matched.
-    let rfc: string | null = null;
-    for (let i = 0; i < 3 && !rfc; i++) {
-      try { rfc = (await resend.getSent(res.id)).message_id ?? null; } catch { /* retry */ }
-      if (!rfc) await new Promise((r) => setTimeout(r, 400));
-    }
-    await markAccepted(sql, m, res.id, rfc, sender.from, replyTo);
+    await markAccepted(sql, m, res.messageId, res.messageId, cfg.user, replyTo);
     return "sent";
   } catch (e) {
     const err = e as Error;
-    const retryable = e instanceof EmailConfigError || (e instanceof EmailApiError && e.retryable);
+    const retryable = e instanceof MailConfigError || (e instanceof MailError && e.retryable);
     await sql`update email_messages set status = 'FAILED', error = ${err.message.slice(0, 1000)} where id = ${messageId}`;
     await audit(sql, { campaignId: m.campaign_id, invitationId: m.invitation_id, action: "email.send_failed", details: { kind: m.kind, error: err.message, retryable } });
     throw e;

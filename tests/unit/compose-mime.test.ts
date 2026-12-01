@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { creatorSubject, escalationSubject, SUMMARY_SUBJECT, templateBody, validateDraft } from "@/lib/negotiation/compose";
 import { extractEmailAddress, htmlToText, isAutoReply, parseInviteCode, stripQuoted } from "@/lib/email/parse";
-import { createHmac } from "crypto";
-import { verifyWebhook, replyTokenFromAddresses } from "@/lib/email/resend";
+import { parseRawMail, replyAddressFor, replyTokenFromAddresses } from "@/lib/email/mailbox";
 import { buildSummary } from "../support/summary";
 
 const brief = { inviteCode: "INV-001", creatorName: "Riya Kapoor", campaign: "Glow Serum Launch", product: null, deliverables: "1 Reel and 2 Stories", postingDeadline: "2026-12-15", senderName: "Glowleaf Partnerships" };
@@ -57,24 +56,42 @@ describe("inbound parsing", () => {
   });
 
   it("extracts the per-invitation reply token from recipient addresses", () => {
-    expect(replyTokenFromAddresses(["someone@else.com", "partnerships+a1b2c3d4e5f60718@outreach.inmykona.in"])).toBe("a1b2c3d4e5f60718");
-    expect(replyTokenFromAddresses(["partnerships@outreach.inmykona.in"])).toBeNull();
+    expect(replyTokenFromAddresses(["someone@else.com", "shreya+a1b2c3d4e5f60718@school.example"])).toBe("a1b2c3d4e5f60718");
+    expect(replyTokenFromAddresses(["shreya@school.example"])).toBeNull();
   });
 });
 
-describe("Resend webhook verification (Svix)", () => {
-  const secret = "whsec_" + Buffer.from("super-secret-signing-key-123456").toString("base64");
-  const sign = (id: string, ts: string, body: string) =>
-    "v1," + createHmac("sha256", Buffer.from(secret.slice(6), "base64")).update(`${id}.${ts}.${body}`).digest("base64");
-  it("accepts a valid signature and rejects tampering, wrong secret and stale timestamps", () => {
-    const body = JSON.stringify({ type: "email.received", data: { email_id: "abc" } });
-    const ts = String(Math.floor(Date.now() / 1000));
-    const h = { id: "msg_1", timestamp: ts, signature: `v1,bogus ${sign("msg_1", ts, body)}` };
-    expect(verifyWebhook(body, h, secret)).toBe(true);
-    expect(verifyWebhook(body + " ", h, secret)).toBe(false);
-    expect(verifyWebhook(body, h, "whsec_" + Buffer.from("other").toString("base64"))).toBe(false);
-    const old = String(Math.floor(Date.now() / 1000) - 3600);
-    expect(verifyWebhook(body, { id: "msg_1", timestamp: old, signature: sign("msg_1", old, body) }, secret)).toBe(false);
-    expect(verifyWebhook(body, { id: null, timestamp: ts, signature: null }, secret)).toBe(false);
+describe("mailbox parsing (real mailparser)", () => {
+  it("parses a raw Gmail reply: sender, plus-address recipient, threading headers, body", async () => {
+    const raw = [
+      "Delivered-To: shreya+a1b2c3d4e5f60718@school.example",
+      'From: "Riya K" <Riya.Kapoor@Example.com>',
+      "To: Glowleaf Partnerships <shreya+a1b2c3d4e5f60718@school.example>",
+      "Subject: Re: [INV-001] Glowleaf Creator Collaboration: Glow Serum Launch",
+      "Message-ID: <reply-1@mail.example.com>",
+      "In-Reply-To: <abc.glowleaf@school.example>",
+      "References: <root.glowleaf@school.example> <abc.glowleaf@school.example>",
+      "Date: Tue, 01 Dec 2026 10:00:00 +0530",
+      'Content-Type: text/plain; charset="UTF-8"',
+      "Content-Transfer-Encoding: 8bit",
+      "",
+      "Yes, I agree to ₹12,000.",
+      "",
+      "On Mon, 30 Nov 2026 at 18:00, Glowleaf <shreya@school.example> wrote:",
+      "> Hi Riya,",
+    ].join("\r\n");
+    const m = await parseRawMail(raw, "imap:1:42", 42);
+    expect(m.from).toBe("riya.kapoor@example.com");
+    expect(m.to).toContain("shreya+a1b2c3d4e5f60718@school.example");
+    expect(replyTokenFromAddresses(m.to)).toBe("a1b2c3d4e5f60718");
+    expect(m.inReplyTo).toBe("<abc.glowleaf@school.example>");
+    expect(m.references).toContain("<root.glowleaf@school.example>");
+    expect(m.messageId).toBe("<reply-1@mail.example.com>");
+    expect(stripQuoted(m.text)).toBe("Yes, I agree to ₹12,000.");
+    expect(m.key).toBe("imap:1:42");
+  });
+
+  it("builds per-invitation plus-addresses on the sender's own mailbox", () => {
+    expect(replyAddressFor("shreya_malu@pg27.mesaschool.co", "a1b2c3d4e5f60718")).toBe("shreya_malu+a1b2c3d4e5f60718@pg27.mesaschool.co");
   });
 });

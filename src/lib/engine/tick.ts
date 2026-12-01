@@ -1,9 +1,9 @@
 import "server-only";
 import { db } from "@/lib/db";
-import { EmailApiError, EmailConfigError } from "@/lib/email/resend";
+import { MailConfigError, MailError } from "@/lib/email/mailbox";
 import { claimDueJobs, completeJob, deferJob, failJob, audit, InvitationBusy, type Job } from "./queue";
 import { onPermanentSendFailure, sendQueuedMessage } from "./outbound";
-import { pollReceived } from "./inbound";
+import { syncInbox } from "./inbound";
 import { AiUnavailableError, processInbound } from "./processor";
 import { finalizeCampaign, handleCutoff, handleInvitationTimeout, handleReminder } from "./campaigns";
 
@@ -48,7 +48,7 @@ export async function processJobs(budgetMs = 40_000): Promise<{ processed: numbe
       } catch (e) {
         const err = e as Error;
         if (e instanceof InvitationBusy) { await deferJob(job.id, 15); stats.deferred++; return; }
-        const retryable = e instanceof EmailConfigError || e instanceof AiUnavailableError || (e instanceof EmailApiError ? e.retryable : true);
+        const retryable = e instanceof MailConfigError || e instanceof AiUnavailableError || (e instanceof MailError ? e.retryable : true);
         const permanent = await failJob(job, err.message, retryable);
         stats.failed++;
         if (permanent) await onPermanentFailure(job, err.message);
@@ -78,10 +78,10 @@ async function sweep() {
     on conflict (dedupe_key) do nothing`;
 }
 
-/** One engine pass: pull any replies the webhook missed, run due jobs, recover stranded work. */
+/** One engine pass: read new replies from the mailbox (IMAP), run due jobs, recover stranded work. */
 export async function tick(source: string) {
   const started = Date.now();
-  const inbox = await pollReceived().catch((e) => ({ error: (e as Error).message }));
+  const inbox = await syncInbox().catch((e) => ({ error: (e as Error).message }));
   const jobs = await processJobs(35_000);
   await sweep().catch(() => {});
   const jobs2 = Date.now() - started < 45_000 ? await processJobs(8_000) : { processed: 0, failed: 0, deferred: 0 };

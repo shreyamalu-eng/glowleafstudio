@@ -4,7 +4,7 @@ import { sha256 } from "@/lib/crypto";
 import { validateWorkbook, type WorkbookValidation } from "@/lib/workbook/validate";
 import { creatorSubject, formatSummaryFee, SUMMARY_SUBJECT, templateBody } from "@/lib/negotiation/compose";
 import { isTerminal, type InvitationStatus } from "@/lib/negotiation/types";
-import { resend, senderConfig, EmailConfigError } from "@/lib/email/resend";
+import { mailbox, mailConfig, MailConfigError } from "@/lib/email/mailbox";
 import { audit, cancelInvitationJobs, enqueue, getSettings } from "./queue";
 import { queueCreatorEmail } from "./outbound";
 import { briefFor, loadInvitation } from "./processor";
@@ -66,19 +66,13 @@ export async function createCampaignFromWorkbook(buf: Buffer, filename: string, 
 
 export class LaunchError extends Error {}
 
-/** Refuses to launch unless the sender domain is verified in Resend for both sending and receiving replies. */
+/** Refuses to launch unless the mailbox credentials work, so invitations never sit unsent. */
 export async function assertSendingReady() {
-  let domain: string;
-  try { domain = senderConfig().domain; } catch (e) { throw new LaunchError(`${(e as EmailConfigError).message} No emails were sent.`); }
-  let domains;
-  try { domains = (await resend.listDomains()).data; } catch (e) { throw new LaunchError(`Could not reach Resend: ${(e as Error).message}. No emails were sent.`); }
-  const d = domains.find((x) => x.name.toLowerCase() === domain);
-  if (!d) throw new LaunchError(`The sender domain ${domain} is not set up in Resend. No emails were sent.`);
-  if (d.status !== "verified") throw new LaunchError(`The sender domain ${domain} is not verified yet (status: ${d.status}). Add its DNS records, then launch. No emails were sent.`);
-  if (d.capabilities?.receiving && d.capabilities.receiving !== "enabled") throw new LaunchError(`Receiving is not enabled for ${domain}, so replies could not be read. No emails were sent.`);
+  try { mailConfig(); } catch (e) { throw new LaunchError(`${(e as MailConfigError).message} No emails were sent.`); }
+  try { await mailbox.verify(); } catch (e) { throw new LaunchError(`Could not log in to the mailbox: ${(e as Error).message} No emails were sent.`); }
 }
 
-/** Explicit manager launch. Sends nothing unless the campaign is fully valid and the sender domain is verified. */
+/** Explicit manager launch. Sends nothing unless the campaign is fully valid and the mailbox login works. */
 export async function launchCampaign(campaignId: string, actor = "manager") {
   await assertSendingReady();
   const sql = db();
@@ -159,7 +153,7 @@ export async function handleCutoff(campaignId: string, attempt = 0): Promise<"do
           where invitation_id = ${inv.id} and direction = 'OUTBOUND' and kind <> 'ESCALATION' and status in ('QUEUED','FAILED')`;
         const { createEscalation } = await import("./escalations");
         await createEscalation(tx, inv.id, { category: "DELIVERY_FAILURE", reason: "The invitation email could not be sent before the campaign cutoff.",
-          decisionRequired: "Check the email settings (Resend domain/API key) and the creator's address, then contact the creator directly or close the invitation." });
+          decisionRequired: "Check the mailbox settings (MAIL_USER / MAIL_PASSWORD) and the creator's address, then contact the creator directly or close the invitation." });
         continue;
       }
       await tx`update invitations set status = 'NO_RESPONSE', outcome_reason = ${inv.status === "CONTACTED" ? "No reply by the campaign cutoff" : "No reply to our last message by the campaign cutoff"},

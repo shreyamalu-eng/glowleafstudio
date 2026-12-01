@@ -31,7 +31,7 @@ export const ACTION_LABELS: Record<string, string> = {
   "campaign.launched": "Campaign launched",
   "campaign.cutoff": "Two-hour cutoff reached",
   "campaign.summary_queued": "Summary email queued",
-  "email.accepted": "Email accepted by Resend",
+  "email.accepted": "Email accepted by mail server",
   "email.delivered": "Email delivered",
   "email.bounced": "Email bounced",
   "email.failed": "Email delivery failed",
