@@ -27,7 +27,7 @@ describe("workbook validation", () => {
   it("2. blocks a workbook with a missing sheet", () => {
     const v = validateWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, ["C001", "A", "a@x.com", "", 1, 2]] }), TODAY);
     expect(v.ok).toBe(false);
-    expect(v.errors[0].message).toMatch(/"Invitations" sheet \(campaign invitations\) is missing/);
+    expect(v.errors[0].message).toMatch(/Couldn't find the invitations/);
   });
 
   it("3. blocks a creator with no email, naming row and field", () => {
@@ -90,11 +90,46 @@ describe("workbook validation", () => {
     expect(validateWorkbook(xls, TODAY).ok).toBe(true);
   });
 
-  it("explains a workbook from a different template in one clear message", () => {
+  it("accepts a workbook with different sheet names and header wording (detected by content)", () => {
+    const buf = makeWorkbook({
+      Guests: [["Influencer ID", "Full Name", "Contact Email", "Category", "Base Rate (INR)", "Approved Cap (INR)"],
+        ["G1", "Neha Rao", "neha@example.in", "Beauty", "₹9,000", 12000], ["G2", "Ravi K", "ravi@example.in", "Food", 7000, 9000]],
+      Event: [["Invitation No", "Guest ID", "Event", "Content", "Due Date", "Report to (email)"],
+        ["BB-01", "G1", "Basil Brass Launch", "1 Reel", "2026-12-20", "owner@basilbrass.in"],
+        ["BB-02", "G2", "Basil Brass Launch", "2 Stories", "20/12/2026", "owner@basilbrass.in"]],
+    });
+    const v = validateWorkbook(buf, TODAY);
+    expect(v.errors).toEqual([]);
+    expect(v.ok).toBe(true);
+    expect(v.preview!.recipients.map((r) => [r.inviteCode, r.email, r.standardFee, r.maxFee])).toEqual([
+      ["BB-01", "neha@example.in", 9000, 12000], ["BB-02", "ravi@example.in", 7000, 9000]]);
+    expect(v.invitations[1].postingDeadline).toBe("2026-12-20");
+    expect(v.invitations[0].managerEmail).toBe("owner@basilbrass.in");
+  });
+
+  it("ignores metric columns like Followers / Engagement Rate when finding fees", () => {
+    const buf = makeWorkbook({
+      Roster: [["Creator ID", "Name", "Followers", "Engagement Rate", "Email", "Standard Fee", "Max Fee"], ["C1", "A B", 120000, "4.2%", "a@b.co", 10000, 14000]],
+      Invites: [INVITES_HEADER, ["I-1", "C1", "Camp", "1 Reel", "2026-12-20", "m@b.co"]],
+    });
+    const v = validateWorkbook(buf, TODAY);
+    expect(v.ok).toBe(true);
+    expect(v.creators[0]).toMatchObject({ standardFee: 10000, maxFee: 14000, email: "a@b.co" });
+  });
+
+  it("finds the header row below a title row", () => {
+    const buf = makeWorkbook({
+      Sheet1: [["Creator roster - December"], [], CREATORS_HEADER, ["C1", "A B", "a@b.co", "", 1000, 2000]],
+      Sheet2: [["Invites"], INVITES_HEADER, ["I-1", "C1", "Camp", "1 Reel", "2026-12-20", "m@b.co"]],
+    });
+    expect(validateWorkbook(buf, TODAY).ok).toBe(true);
+  });
+
+  it("explains a workbook that has neither a roster nor invitations, listing what it found", () => {
     const v = validateWorkbook(makeWorkbook({ Guests: [["name"], ["A"]], Event: [["date"], ["2026-12-01"]] }), TODAY);
     expect(v.ok).toBe(false);
     expect(v.errors).toHaveLength(1);
-    expect(v.errors[0].message).toMatch(/needs exactly two sheets, "Creators".*"Invitations".*contains "Guests", "Event"/);
+    expect(v.errors[0].message).toMatch(/Couldn't find the creator roster or the invitations.*"Guests", "Event"/);
   });
 
   it("rejects non-Excel content and empty sheets without throwing", () => {
@@ -105,6 +140,7 @@ describe("workbook validation", () => {
   it("missing column is reported against the header row", () => {
     const v = validateWorkbook(makeWorkbook({ Creators: [["creator_id", "name", "niche", "standard_fee", "max_fee"]], Invitations: [INVITES_HEADER] }), TODAY);
     expect(v.errors[0]).toMatchObject({ field: "email", row: 1 });
+    expect(v.errors[0].message).toMatch(/Columns found: creator_id, name, niche, standard_fee, max_fee/);
   });
 
   it("parses fees, dates and emails", () => {
