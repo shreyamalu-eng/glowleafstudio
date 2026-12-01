@@ -118,8 +118,9 @@ create table if not exists invitations (
   reminder_count int not null default 0,
   inbound_count int not null default 0,
   subject text,
-  -- per-invitation reply address token: replies go to <sender>+<reply_token>@<domain>
+  -- per-invitation reply address token: Reply-To is <sender>+<reply_token>@<domain> (Gmail plus-addressing)
   reply_token text not null default substr(replace(gen_random_uuid()::text, '-', ''), 1, 16),
+  thread_id text,                                   -- Gmail thread id of this invitation's conversation
   root_rfc_message_id text,
   last_rfc_message_id text,
   contacted_at timestamptz,
@@ -143,6 +144,7 @@ create table if not exists invitations (
   constraint invitations_single_clarification check (clarification_count <= 1)
 );
 create unique index if not exists invitations_reply_token_uidx on invitations(reply_token);
+create unique index if not exists invitations_thread_uidx on invitations(thread_id) where thread_id is not null;
 create index if not exists invitations_campaign_idx on invitations(campaign_id);
 create index if not exists invitations_status_idx on invitations(status);
 create index if not exists invitations_code_idx on invitations(invite_code);
@@ -186,17 +188,28 @@ end $$;
 drop trigger if exists invitations_rules on invitations;
 create trigger invitations_rules before update on invitations for each row execute function enforce_invitation_rules();
 
--- ---------- mail provider state (Resend; API key lives only in server env) ----------
-create table if not exists mail_state (
-  id int primary key default 1 check (id = 1),
-  last_poll_at timestamptz,
-  last_poll_error text,
-  last_webhook_at timestamptz,
-  webhook_events int not null default 0,
-  poll_lease_until timestamptz,
+-- ---------- email accounts (Gmail OAuth tokens — never exposed to clients) ----------
+create table if not exists email_accounts (
+  id uuid primary key default gen_random_uuid(),
+  provider text not null default 'gmail',
+  email text not null unique,
+  refresh_token_enc text not null,   -- AES-256-GCM, key held only in server env
+  access_token_enc text,
+  access_token_expires_at timestamptz,
+  scopes text,
+  status text not null default 'CONNECTED' check (status in ('CONNECTED','REAUTH_REQUIRED','DISCONNECTED')),
+  history_id text,
+  watch_expiration timestamptz,
+  watch_status text,
+  last_sync_at timestamptz,
+  last_sync_error text,
+  last_push_at timestamptz,
+  sync_lease_until timestamptz,
+  created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
-insert into mail_state (id) values (1) on conflict do nothing;
+drop trigger if exists email_accounts_updated on email_accounts;
+create trigger email_accounts_updated before update on email_accounts for each row execute function set_updated_at();
 
 -- ---------- email messages ----------
 create table if not exists email_messages (
@@ -212,14 +225,15 @@ create table if not exists email_messages (
   body_text text not null default '',
   body_clean text,
   body_hash text,
-  provider_message_id text unique,      -- Resend email id (sent or received)
+  provider_message_id text unique,      -- Gmail message id (sent or received)
+  thread_id text,                       -- Gmail thread id
   rfc_message_id text,
   in_reply_to text,
   references_header text,
   idempotency_key text unique,
   allow_after_terminal boolean not null default false,
   classification jsonb,
-  delivery_status text,                 -- last Resend delivery event (delivered, bounced, ...)
+  delivery_status text,                 -- bounced, when a bounce notification arrives
   error text,
   attempts int not null default 0,
   sent_at timestamptz,
@@ -230,6 +244,7 @@ create table if not exists email_messages (
 );
 create index if not exists email_messages_inv_idx on email_messages(invitation_id, created_at);
 create index if not exists email_messages_rfc_idx on email_messages(rfc_message_id);
+create index if not exists email_messages_thread_idx on email_messages(thread_id);
 create index if not exists email_messages_status_idx on email_messages(status);
 drop trigger if exists email_messages_updated on email_messages;
 create trigger email_messages_updated before update on email_messages for each row execute function set_updated_at();
@@ -345,7 +360,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['profiles','app_settings','campaigns','creators','invitations','email_messages',
-    'negotiation_events','escalations','manager_decisions','scheduled_jobs','do_not_contact','mail_state',
+    'negotiation_events','escalations','manager_decisions','scheduled_jobs','do_not_contact','email_accounts',
     'audit_logs','campaign_summaries'] loop
     execute format('alter table %I enable row level security', t);
   end loop;
@@ -362,8 +377,8 @@ begin
     end loop;
     execute 'drop policy if exists profiles_self on profiles';
     execute 'create policy profiles_self on profiles for all to authenticated using (id = auth.uid()) with check (id = auth.uid())';
-    -- mail_state and scheduled_jobs: no policies => no anon/authenticated access at all
-    execute 'revoke all on mail_state from anon, authenticated';
+    -- email_accounts and scheduled_jobs: no policies => no anon/authenticated access at all
+    execute 'revoke all on email_accounts from anon, authenticated';
   end if;
 end $$;
 

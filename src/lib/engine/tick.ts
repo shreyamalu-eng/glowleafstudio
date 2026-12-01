@@ -1,9 +1,10 @@
 import "server-only";
 import { db } from "@/lib/db";
-import { EmailApiError, EmailConfigError } from "@/lib/email/resend";
+import { env } from "@/lib/env";
+import { GmailApiError, GmailAuthError, getActiveAccount, gmailApi } from "@/lib/gmail/client";
 import { claimDueJobs, completeJob, deferJob, failJob, audit, InvitationBusy, type Job } from "./queue";
 import { onPermanentSendFailure, sendQueuedMessage } from "./outbound";
-import { pollReceived } from "./inbound";
+import { syncMailbox } from "./inbound";
 import { AiUnavailableError, processInbound } from "./processor";
 import { finalizeCampaign, handleCutoff, handleInvitationTimeout, handleReminder } from "./campaigns";
 
@@ -48,7 +49,7 @@ export async function processJobs(budgetMs = 40_000): Promise<{ processed: numbe
       } catch (e) {
         const err = e as Error;
         if (e instanceof InvitationBusy) { await deferJob(job.id, 15); stats.deferred++; return; }
-        const retryable = e instanceof EmailConfigError || e instanceof AiUnavailableError || (e instanceof EmailApiError ? e.retryable : true);
+        const retryable = e instanceof GmailAuthError || e instanceof AiUnavailableError || (e instanceof GmailApiError ? e.retryable : true);
         const permanent = await failJob(job, err.message, retryable);
         stats.failed++;
         if (permanent) await onPermanentFailure(job, err.message);
@@ -78,14 +79,34 @@ async function sweep() {
     on conflict (dedupe_key) do nothing`;
 }
 
-/** One engine pass: pull any replies the webhook missed, run due jobs, recover stranded work. */
+export async function renewWatchIfNeeded(force = false) {
+  const topic = env.pubsubTopic();
+  const acct = await getActiveAccount();
+  if (!topic || !acct || acct.status !== "CONNECTED") return null;
+  if (!force && acct.watch_expiration && new Date(acct.watch_expiration).getTime() - Date.now() > 24 * 3600_000) return "valid";
+  try {
+    const w = await gmailApi.watch(acct, topic);
+    await db()`update email_accounts set watch_expiration = ${new Date(Number(w.expiration))}, watch_status = 'ACTIVE',
+      history_id = coalesce(history_id, ${w.historyId}) where id = ${acct.id}`;
+    return "renewed";
+  } catch (e) {
+    await db()`update email_accounts set watch_status = ${`ERROR: ${(e as Error).message.slice(0, 300)}`} where id = ${acct.id}`;
+    return "error";
+  }
+}
+
+let lastScan = 0;
+/** One engine pass: pull new mail (History API + periodic inbox scan), run due jobs, recover stranded work, renew the watch. */
 export async function tick(source: string) {
   const started = Date.now();
-  const inbox = await pollReceived().catch((e) => ({ error: (e as Error).message }));
+  const scan = Date.now() - lastScan > 5 * 60_000;
+  if (scan) lastScan = Date.now();
+  const sync = await syncMailbox({ scan }).catch((e) => ({ error: (e as Error).message }));
   const jobs = await processJobs(35_000);
   await sweep().catch(() => {});
   const jobs2 = Date.now() - started < 45_000 ? await processJobs(8_000) : { processed: 0, failed: 0, deferred: 0 };
-  return { source, inbox, jobs: { processed: jobs.processed + jobs2.processed, failed: jobs.failed + jobs2.failed, deferred: jobs.deferred + jobs2.deferred }, ms: Date.now() - started };
+  const watch = await renewWatchIfNeeded().catch(() => "error");
+  return { source, sync, jobs: { processed: jobs.processed + jobs2.processed, failed: jobs.failed + jobs2.failed, deferred: jobs.deferred + jobs2.deferred }, watch, ms: Date.now() - started };
 }
 
 export const _test = { runJob };

@@ -118,7 +118,7 @@ export default async function OverviewPage() {
 function describe(a: any): string {
   const d = a.details ?? {};
   if (a.action === "agent.decision") return `Agent: ${String(d.intent ?? "").toLowerCase()} → ${String(d.decision ?? "").replace(/_/g, " ").toLowerCase()}${d.fee ? ` (${inr(d.fee)})` : ""}`;
-  if (a.action === "email.accepted") return `${String(d.kind ?? "Email").replace(/_/g, " ").toLowerCase()} sent → ${(d.to ?? []).join(", ")}`;
+  if (a.action === "email.accepted") return `${String(d.kind ?? "Email").replace(/_/g, " ").toLowerCase()} accepted by Gmail → ${(d.to ?? []).join(", ")}`;
   if (a.action === "email.received") return `Reply received from ${d.from ?? "unknown"}${d.kind && d.kind !== "REPLY" ? ` (${String(d.kind).toLowerCase().replace(/_/g, " ")})` : ""}`;
   if (a.action === "invitation.escalated") return `Escalated: ${d.reason ?? ""}`;
   if (a.action === "email.send_failed") return `Send failed: ${d.error ?? ""}`;
