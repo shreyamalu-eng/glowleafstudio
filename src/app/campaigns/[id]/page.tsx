@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Card, CardHeader, Notice, PageHeader, Stat, StatusBadge, Table, Td, Th } from "@/components/ui";
+import { Card, CardHeader, Notice, Orb, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { SetupNotice } from "@/components/setup-notice";
 import { ValidationReport } from "@/components/validation-report";
 import { safeQuery, sql } from "@/lib/queries";
@@ -35,53 +35,75 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
   const done = invs.filter((i: any) => ["CONFIRMED", "DECLINED", "NO_RESPONSE", "ESCALATED"].includes(i.status)).length;
   const spend = invs.filter((i: any) => i.status === "CONFIRMED").reduce((s: number, i: any) => s + Number(i.agreed_fee), 0);
 
+  const pct = invs.length ? Math.round((done / invs.length) * 100) : 0;
   return (
     <>
-      <PageHeader back={{ href: "/campaigns", label: "Campaigns" }}
-        title={<span className="flex items-center gap-2">{c.name} <StatusBadge status={c.status} /></span>}
+      <PageHeader back={{ href: "/campaigns", label: "Campaigns" }} eyebrow={<span className="inline-flex items-center gap-2">Campaign <StatusBadge status={c.status} /></span>}
+        title={c.name}
         description={<>{c.workbook_filename} · uploaded {dateTime(c.created_at)}{c.launched_at && <> · launched {dateTime(c.launched_at)} · cutoff {dateTime(c.cutoff_at)} ({timeAgo(c.cutoff_at)})</>}</>}
         action={c.status === "READY" ? <LaunchButton campaignId={c.id} count={invs.length} /> : ["ACTIVE", "FINALIZING"].includes(c.status) ? <SyncButton /> : null} />
 
-      {c.status === "VALIDATION_FAILED" && <div className="mb-4"><Notice tone="error" title="This workbook was rejected">Nothing was sent to any creator. <Link href="/campaigns/new" className="underline">Upload a corrected workbook</Link>.</Notice></div>}
-      {c.status === "READY" && <div className="mb-4"><Notice tone="info" title="Ready to launch">Review the recipients below. Launching sends each creator their invitation at the standard fee, schedules one reminder after {c.reminder_after_minutes} minutes, and closes the campaign {c.cutoff_minutes} minutes after launch.</Notice></div>}
+      {c.status === "VALIDATION_FAILED" && <div className="mb-5"><Notice tone="error" title="This workbook was rejected">Nothing was sent to any creator. <Link href="/campaigns/new" className="font-semibold underline">Upload a corrected workbook</Link>.</Notice></div>}
+      {c.status === "READY" && <div className="mb-5"><Notice tone="info" title="Ready to launch">Review the recipients below. Launching sends each creator their invitation at the standard fee, schedules one reminder after {c.reminder_after_minutes} minutes, and closes the campaign {c.cutoff_minutes} minutes after launch.</Notice></div>}
 
       {c.status === "VALIDATION_FAILED" || c.status === "READY" ? <ValidationReport validation={v} doNotContact={dnc} /> : (
         <>
-          <Card className="mb-6">
-            <div className="grid grid-cols-2 divide-x divide-line sm:grid-cols-6">
-              <Stat label="Accounted for" value={`${done}/${invs.length}`} />
-              <Stat label="Confirmed" value={count("CONFIRMED")} tone="good" />
-              <Stat label="Declined" value={count("DECLINED")} />
-              <Stat label="No response" value={count("NO_RESPONSE")} />
-              <Stat label="Escalated" value={count("ESCALATED")} tone={count("ESCALATED") ? "warn" : "default"} />
-              <Stat label="Confirmed spend" value={inr(spend)} hint={c.completed_at ? `closed in ${duration(c.launched_at, c.completed_at)}` : undefined} />
+          <div className="relative mb-5 overflow-hidden rounded-4xl bg-gradient-to-r from-[#FFF1EA] via-[#FFE6EE] to-[#EEE8FF] p-2">
+            <div className="glow-blob -left-10 -top-16 h-48 w-48 opacity-40" />
+            <div className="relative grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+              <div className="rounded-3xl bg-night px-5 py-4 text-white">
+                <div className="text-[32px] font-bold leading-none tabular">{pct}<span className="text-lg">%</span></div>
+                <div className="mt-1.5 text-xs text-white/70">{done}/{invs.length} accounted for</div>
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/15"><div className="h-full rounded-full bg-gradient-to-r from-glow-400 to-[#FF5E8A]" style={{ width: `${pct}%` }} /></div>
+              </div>
+              {[["Confirmed", count("CONFIRMED"), "text-[#11774A]"], ["Declined", count("DECLINED"), ""], ["No response", count("NO_RESPONSE"), ""], ["Escalated", count("ESCALATED"), count("ESCALATED") ? "text-glow-600" : ""]].map(([l, n, cls]) => (
+                <div key={String(l)} className="rounded-3xl bg-white/80 px-5 py-4 backdrop-blur">
+                  <div className={`text-[32px] font-bold leading-none tabular ${cls}`}>{n}</div><div className="mt-1.5 text-xs font-medium text-ink-faint">{l}</div>
+                </div>
+              ))}
+              <div className="rounded-3xl bg-white/80 px-5 py-4 backdrop-blur">
+                <div className="text-[26px] font-bold leading-none tabular">{inr(spend)}</div><div className="mt-1.5 text-xs font-medium text-ink-faint">Confirmed spend{c.completed_at ? ` · ${duration(c.launched_at, c.completed_at)}` : ""}</div>
+              </div>
             </div>
-            <div className="h-1 bg-muted"><div className="h-full bg-forest transition-all" style={{ width: `${invs.length ? (done / invs.length) * 100 : 0}%` }} /></div>
-          </Card>
+          </div>
 
-          <Card className="mb-6">
-            <CardHeader title="Invitation tracker" description="Each row is an independent email conversation." />
+          <Card className="mb-5">
+            <CardHeader title="Invitation tracker" description="Each row is an independent email conversation, so open one to read the thread." />
             <Table>
-              <thead><tr><Th>Invite</Th><Th>Creator</Th><Th>Status</Th><Th className="text-right">Standard</Th><Th className="text-right">On the table</Th><Th className="text-right">Agreed</Th><Th>Emails</Th><Th>Last activity</Th></tr></thead>
+              <thead><tr><Th>Creator</Th><Th>Invite</Th><Th>Status</Th><Th className="text-right">Standard</Th><Th className="text-right">On the table</Th><Th className="text-right">Agreed</Th><Th>Emails</Th><Th>Last activity</Th></tr></thead>
               <tbody>{invs.map((i: any) => (
-                <tr key={i.id} className="hover:bg-muted/40">
-                  <Td><Link href={`/campaigns/${c.id}/invitations/${encodeURIComponent(i.invite_code)}`} className="font-mono text-xs font-medium text-forest hover:underline">{i.invite_code}</Link></Td>
-                  <Td><div>{i.creator_name}</div><div className="font-mono text-2xs text-ink-faint">{i.creator_email}</div></Td>
-                  <Td><StatusBadge status={i.status} />{i.invite_status === "FAILED" && <div className="text-2xs text-red-700">send failing — retrying</div>}{i.outcome_reason && ["DECLINED", "NO_RESPONSE", "ESCALATED"].includes(i.status) && <div className="max-w-[220px] truncate text-2xs text-ink-faint" title={i.outcome_reason}>{i.outcome_reason}</div>}</Td>
-                  <Td className="text-right tabular text-ink-soft">{inr(i.standard_fee)}</Td>
+                <tr key={i.id} className="group">
+                  <Td>
+                    <Link href={`/campaigns/${c.id}/invitations/${encodeURIComponent(i.invite_code)}`} className="flex items-center gap-3">
+                      <Orb name={i.creator_name} size={36} />
+                      <span className="min-w-0"><span className="block font-semibold group-hover:text-glow">{i.creator_name}</span><span className="block truncate text-2xs text-ink-faint">{i.creator_email}</span></span>
+                    </Link>
+                  </Td>
+                  <Td><span className="rounded-full bg-muted px-2.5 py-1 font-mono text-2xs font-semibold">{i.invite_code}</span></Td>
+                  <Td><StatusBadge status={i.status} />{i.invite_status === "FAILED" && <div className="mt-1 text-2xs text-glow-700">send failing, retrying</div>}{i.outcome_reason && ["DECLINED", "NO_RESPONSE", "ESCALATED"].includes(i.status) && <div className="mt-1 max-w-[220px] truncate text-2xs text-ink-faint" title={i.outcome_reason}>{i.outcome_reason}</div>}</Td>
+                  <Td className="text-right tabular text-ink-faint">{inr(i.standard_fee)}</Td>
                   <Td className="text-right tabular">{inr(i.current_offer)}{i.max_counter_sent && <div className="text-2xs text-ink-faint">max counter sent</div>}</Td>
-                  <Td className="text-right tabular font-medium">{i.status === "CONFIRMED" ? inr(i.agreed_fee) : "—"}</Td>
-                  <Td className="text-xs text-ink-soft tabular">{i.sent} out · {i.replies} in</Td>
-                  <Td className="text-xs text-ink-soft">{timeAgo(i.last_inbound_at ?? i.last_outbound_at ?? i.updated_at)}</Td>
+                  <Td className="text-right text-[15px] font-bold tabular">{i.status === "CONFIRMED" ? inr(i.agreed_fee) : <span className="text-ink-faint">—</span>}</Td>
+                  <Td className="whitespace-nowrap text-xs text-ink-soft tabular">{i.sent} out · {i.replies} in</Td>
+                  <Td className="whitespace-nowrap text-xs text-ink-faint">{timeAgo(i.last_inbound_at ?? i.last_outbound_at ?? i.updated_at)}</Td>
                 </tr>
               ))}</tbody>
             </Table>
           </Card>
 
-          <Card>
-            <CardHeader title="Creator outreach summary" description={summary ? `Sent once to ${summary.recipients.join(", ")} · ${summary.email_status === "ACCEPTED" ? `sent ${dateTime(summary.sent_at)}` : `email ${String(summary.email_status ?? "queued").toLowerCase()}`}` : "Sent automatically once every invitation has an outcome. Live preview:"} />
-            <pre className="overflow-x-auto px-4 py-3 font-mono text-xs leading-6">{summary?.body ?? buildSummaryClient(invs)}</pre>
-          </Card>
+          <div className="relative overflow-hidden rounded-4xl bg-night p-7 text-white">
+            <div className="glow-blob -right-16 -top-16 h-56 w-56 opacity-50" />
+            <div className="relative flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold uppercase tracking-[0.16em] text-glow-300">Creator outreach summary</div>
+                <div className="mt-1 font-display text-3xl">{summary ? "Sent to your inbox" : "Live preview"}</div>
+              </div>
+              <div className="max-w-md text-right text-xs text-white/60">
+                {summary ? <>Sent once to {summary.recipients.join(", ")} · {summary.email_status === "ACCEPTED" ? `sent ${dateTime(summary.sent_at)}` : `email ${String(summary.email_status ?? "queued").toLowerCase()}`}</> : "Emailed automatically, exactly once, when every invitation has an outcome."}
+              </div>
+            </div>
+            <pre className="relative mt-5 overflow-x-auto rounded-2xl bg-white/5 px-5 py-4 font-mono text-[13px] leading-7 text-white/90">{summary?.body ?? buildSummaryClient(invs)}</pre>
+          </div>
         </>
       )}
     </>

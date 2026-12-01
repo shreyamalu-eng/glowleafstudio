@@ -30,15 +30,15 @@ export function DecisionForm({ escalationId }: { escalationId: string }) {
     <div className="space-y-3 px-4 py-3">
       <div className="space-y-2">
         {OPTIONS.map((o) => (
-          <label key={o.value} className={cn("flex cursor-pointer gap-2.5 rounded-md border px-3 py-2", decision === o.value ? "border-forest bg-forest-50" : "border-line hover:bg-muted/50")}>
-            <input type="radio" name="decision" value={o.value} checked={decision === o.value} onChange={() => setDecision(o.value)} className="mt-0.5 accent-[#1F4D3A]" />
+          <label key={o.value} className={cn("flex cursor-pointer gap-2.5 rounded-2xl border px-3 py-2", decision === o.value ? "border-glow bg-glow-50" : "border-line hover:bg-muted/50")}>
+            <input type="radio" name="decision" value={o.value} checked={decision === o.value} onChange={() => setDecision(o.value)} className="mt-0.5 accent-[#FF6B4A]" />
             <span><span className="block text-[13px] font-medium">{o.label}</span><span className="block text-xs text-ink-faint">{o.help}</span></span>
           </label>
         ))}
       </div>
       <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={3} maxLength={1000}
         placeholder={decision === "APPROVE_TERMS" ? "What is approved (included in the email to the creator), e.g. “3-month Instagram ad usage at the agreed fee”" : "Notes (optional)"}
-        className="w-full rounded-md border border-line bg-surface px-3 py-2 text-[13px] focus:border-forest focus:outline-none focus:ring-2 focus:ring-forest/20" />
+        className="w-full rounded-2xl border border-line bg-surface px-3 py-2 text-[13px] focus:border-glow focus:outline-none focus:ring-2 focus:ring-glow/20" />
       {error && <Notice tone="error">{error}</Notice>}
       <div className="flex justify-end"><Button onClick={submit} disabled={busy}>{busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}Record decision</Button></div>
     </div>

@@ -4,7 +4,7 @@ import { UploadForm } from "./upload-form";
 export default function NewCampaignPage() {
   return (
     <>
-      <PageHeader title="New campaign" description="Upload the roster and invitation workbook." back={{ href: "/campaigns", label: "Campaigns" }} />
+      <PageHeader eyebrow="New campaign" title="Upload the creator workbook" description="Upload the roster and invitation workbook." back={{ href: "/campaigns", label: "Campaigns" }} />
       <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
         <UploadForm />
         <Card>

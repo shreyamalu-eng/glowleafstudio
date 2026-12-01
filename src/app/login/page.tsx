@@ -22,7 +22,7 @@ export default function LoginPage() {
         <h1 className="text-base font-semibold">Sign in to Creator Desk</h1>
         <p className="text-xs text-ink-soft">We&apos;ll email you a sign-in link.</p>
         <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@glowleaf.in"
-          className="h-8 w-full rounded-md border border-line px-2.5 text-[13px] focus:border-forest focus:outline-none" />
+          className="h-10 w-full rounded-2xl border border-line px-2.5 text-[13px] focus:border-glow focus:outline-none" />
         <Button className="w-full" onClick={send} disabled={!email}>Send sign-in link</Button>
         {state === "sent" && <Notice tone="good">Check your inbox.</Notice>}
         {state === "error" && <Notice tone="error">{err}</Notice>}

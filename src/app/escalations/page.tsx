@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Card, Empty, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
+import { Card, Empty, Orb, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { SetupNotice } from "@/components/setup-notice";
 import { safeQuery, sql } from "@/lib/queries";
 import { inr, timeAgo } from "@/lib/utils";
@@ -14,7 +14,7 @@ export default async function EscalationsPage() {
     left join email_messages m on m.id = e.email_message_id order by (e.status = 'OPEN') desc, e.created_at desc limit 200`, [] as any[]);
   return (
     <>
-      <PageHeader title="Escalations" description="Decisions the agents are not allowed to make: extra terms, delivery failures and anything they couldn't interpret." />
+      <PageHeader eyebrow="Needs you" title="Escalations" description="Decisions the agents are not allowed to make: extra terms, delivery failures and anything they couldn't interpret." />
       <SetupNotice error={error} />
       <Card>
         {data.length === 0 ? <Empty title="No escalations" description="When a creator asks for exclusivity, ad usage rights or other terms outside the brief, it lands here and the manager is emailed." /> : (
@@ -22,8 +22,8 @@ export default async function EscalationsPage() {
             <thead><tr><Th>Invite</Th><Th>Creator</Th><Th>Campaign</Th><Th>Reason</Th><Th>Fee on table</Th><Th>Manager email</Th><Th>Status</Th><Th>Raised</Th></tr></thead>
             <tbody>{data.map((e: any) => (
               <tr key={e.id} className="hover:bg-muted/40">
-                <Td><Link href={`/escalations/${e.id}`} className="font-mono text-xs font-medium text-forest hover:underline">{e.invite_code}</Link></Td>
-                <Td>{e.creator_name}</Td>
+                <Td><Link href={`/escalations/${e.id}`} className="rounded-full bg-muted px-2.5 py-1 font-mono text-2xs font-semibold hover:bg-blush">{e.invite_code}</Link></Td>
+                <Td><Link href={`/escalations/${e.id}`} className="flex items-center gap-3"><Orb name={e.creator_name} size={34} /><span className="font-semibold hover:text-glow">{e.creator_name}</span></Link></Td>
                 <Td className="text-xs text-ink-soft">{e.campaign_name}</Td>
                 <Td className="max-w-xs"><div className="line-clamp-2 text-xs">{e.reason}</div></Td>
                 <Td className="tabular text-xs">{inr(e.current_offer)} <span className="text-ink-faint">/ max {inr(e.max_fee)}</span></Td>

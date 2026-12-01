@@ -1,4 +1,4 @@
-# Glowleaf Creator Desk
+# Glowleaf Studio — Creator Desk
 
 An AI-run creator outreach and fee negotiation desk for Glowleaf, a Mumbai D2C skincare brand.
 

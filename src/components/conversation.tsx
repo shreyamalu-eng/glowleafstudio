@@ -1,39 +1,46 @@
-import { ArrowDownLeft, ArrowUpRight } from "lucide-react";
-import { StatusBadge } from "./ui";
+import { Sparkles } from "lucide-react";
+import { Orb, StatusBadge } from "./ui";
 import { cn, dateTime, inr } from "@/lib/utils";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-export function Conversation({ messages }: { messages: any[] }) {
-  if (!messages.length) return <div className="px-4 py-8 text-center text-xs text-ink-faint">No messages yet.</div>;
+export function Conversation({ messages, creatorName }: { messages: any[]; creatorName?: string }) {
+  if (!messages.length) return <div className="px-6 py-10 text-center text-[13px] text-ink-faint">No messages yet.</div>;
   return (
-    <ol className="divide-y divide-line">
+    <ol className="space-y-5 px-5 pb-6 pt-1">
       {messages.map((m) => {
         const inbound = m.direction === "INBOUND";
         const c = m.classification;
+        const who = inbound ? creatorName ?? m.from_email ?? "Creator" : "Glowleaf";
         return (
-          <li key={m.id} className={cn("px-4 py-3", inbound && "bg-canvas")}>
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              {inbound ? <ArrowDownLeft className="h-3.5 w-3.5 text-sky-700" /> : <ArrowUpRight className="h-3.5 w-3.5 text-forest" />}
-              <span className="font-medium">{inbound ? m.from_email : `To ${m.to_emails?.join(", ")}`}</span>
-              <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-ink-soft">{String(m.kind).replace(/_/g, " ").toLowerCase()}</span>
-              <StatusBadge status={m.status} />
-              <span className="ml-auto text-2xs text-ink-faint">{dateTime(m.sent_at ?? m.received_at ?? m.created_at)}</span>
-            </div>
-            <div className="mt-1 truncate text-2xs text-ink-faint">Subject: {m.subject}{m.provider_message_id && <> · message id <span className="font-mono">{m.provider_message_id}</span></>}{m.delivery_status && <> · {m.delivery_status}</>}</div>
-            <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-ink">{(inbound ? m.body_clean || m.body_text : m.body_text) || "(empty)"}</pre>
-            {c && (
-              <div className="mt-2 rounded-md border border-line bg-surface px-3 py-2 text-xs">
-                <span className="font-medium text-ink">AI interpretation:</span>{" "}
-                <span className="font-mono">{c.intent}</span>
-                {c.requested_fee ? <> · requested {inr(c.requested_fee)}</> : null}
-                {c.agreed_fee ? <> · agreed {inr(c.agreed_fee)}</> : null}
-                {c.explicit_fee_acceptance ? <> · explicit acceptance</> : null}
-                {c.additional_terms?.length ? <> · terms: {c.additional_terms.join(", ")}</> : null}
-                {c.decision && <> → rules engine: <span className="font-mono">{c.decision}</span></>}
-                {c.reasoning_summary && <div className="mt-0.5 text-ink-faint">{c.reasoning_summary}</div>}
-              </div>
+          <li key={m.id} className={cn("flex gap-3", !inbound && "flex-row-reverse")}>
+            {inbound ? <Orb name={who} size={36} /> : (
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-night text-[11px] font-bold text-white">GL</span>
             )}
-            {m.error && <div className="mt-1 text-2xs text-red-700">{m.error}</div>}
+            <div className={cn("min-w-0 max-w-[78%]", !inbound && "items-end text-right")}>
+              <div className={cn("mb-1.5 flex flex-wrap items-center gap-2 text-2xs text-ink-faint", !inbound && "justify-end")}>
+                <span className="font-semibold text-ink-soft">{inbound ? m.from_email : `To ${m.to_emails?.join(", ")}`}</span>
+                <span className="rounded-full bg-muted px-2 py-0.5 font-medium">{String(m.kind).replace(/_/g, " ").toLowerCase()}</span>
+                <StatusBadge status={m.status} />
+                <span>{dateTime(m.sent_at ?? m.received_at ?? m.created_at)}</span>
+              </div>
+              <div className={cn("rounded-3xl px-5 py-4 text-left text-[13.5px] leading-relaxed",
+                inbound ? "rounded-tl-lg border border-line bg-surface" : "rounded-tr-lg bg-glow-50 text-ink")}>
+                <div className="mb-2 truncate text-2xs font-semibold text-ink-faint">{m.subject}</div>
+                <pre className="whitespace-pre-wrap break-words font-sans">{(inbound ? m.body_clean || m.body_text : m.body_text) || "(empty)"}</pre>
+              </div>
+              {c && (
+                <div className="mt-2 inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl bg-lavender px-3 py-2 text-left text-xs text-[#4B33B5]">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span className="font-semibold">AI read this as {String(c.intent).toLowerCase().replace(/_/g, " ")}</span>
+                  {c.requested_fee ? <span>· asked {inr(c.requested_fee)}</span> : null}
+                  {c.agreed_fee ? <span>· agreed {inr(c.agreed_fee)}</span> : null}
+                  {c.additional_terms?.length ? <span>· terms: {c.additional_terms.join(", ")}</span> : null}
+                  {c.decision && <span className="rounded-full bg-white/70 px-2 py-0.5 font-mono text-2xs">rules → {c.decision}</span>}
+                  {c.reasoning_summary && <span className="basis-full text-[#6B5AC0]">{c.reasoning_summary}</span>}
+                </div>
+              )}
+              {m.error && <div className="mt-1.5 text-2xs text-glow-700">{m.error}</div>}
+            </div>
           </li>
         );
       })}

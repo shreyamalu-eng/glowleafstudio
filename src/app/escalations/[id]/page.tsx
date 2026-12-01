@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Card, CardHeader, KV, Notice, PageHeader, StatusBadge } from "@/components/ui";
+import { Card, CardHeader, KV, Notice, Orb, PageHeader, StatusBadge } from "@/components/ui";
 import { Conversation } from "@/components/conversation";
 import { SetupNotice } from "@/components/setup-notice";
 import { safeQuery, sql } from "@/lib/queries";
@@ -31,7 +31,8 @@ export default async function EscalationPage({ params }: { params: Promise<{ id:
   return (
     <>
       <PageHeader back={{ href: "/escalations", label: "Escalations" }}
-        title={<span className="flex items-center gap-2">Escalation <span className="font-mono">{e.invite_code}</span> <StatusBadge status={e.status} /></span>}
+        eyebrow={<span className="inline-flex items-center gap-2">Escalation · {e.invite_code} <StatusBadge status={e.status} /></span>}
+        title={<span className="flex items-center gap-4"><Orb name={e.creator_name} size={56} ring />{e.creator_name}</span>}
         description={<>{e.creator_name} · {e.campaign_name} · <Link href={`/campaigns/${e.campaign_id}/invitations/${encodeURIComponent(e.invite_code)}`} className="underline">invitation</Link></>} />
       <div className="grid gap-6 lg:grid-cols-[1fr_380px]">
         <div className="space-y-6">
@@ -39,8 +40,8 @@ export default async function EscalationPage({ params }: { params: Promise<{ id:
             <CardHeader title="Why this needs you" />
             <div className="space-y-3 px-4 py-3 text-[13px]">
               <p>{e.reason}</p>
-              {e.creator_message && <blockquote className="whitespace-pre-wrap border-l-2 border-forest/40 pl-3 text-ink-soft">{e.creator_message}</blockquote>}
-              <div className="rounded-md bg-muted/60 px-3 py-2 text-xs">
+              {e.creator_message && <blockquote className="whitespace-pre-wrap rounded-2xl rounded-tl-md border border-line bg-muted px-4 py-3 text-ink">{e.creator_message}</blockquote>}
+              <div className="rounded-2xl bg-lavender px-4 py-3 text-xs text-[#4B33B5]">
                 <span className="font-medium">AI interpretation:</span> {ai.intent ?? "—"}
                 {ai.additional_terms?.length ? <> · terms: {ai.additional_terms.join(", ")}</> : null}
                 {ai.requested_fee ? <> · requested {inr(ai.requested_fee)}</> : null}
@@ -49,7 +50,7 @@ export default async function EscalationPage({ params }: { params: Promise<{ id:
               <p className="text-xs text-ink-soft"><span className="font-medium text-ink">Decision required:</span> {e.decision_required}</p>
             </div>
           </Card>
-          <Card><CardHeader title="Full conversation" /><Conversation messages={messages} /></Card>
+          <Card><CardHeader title="Full conversation" /><Conversation messages={messages} creatorName={e.creator_name} /></Card>
         </div>
         <div className="space-y-6">
           <Card>

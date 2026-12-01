@@ -1,4 +1,5 @@
-import { Card, CardHeader, KV, Notice, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
+import { Card, CardHeader, IconTile, KV, Notice, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
+import { Activity, Inbox, ListChecks, ShieldOff, SlidersHorizontal } from "lucide-react";
 import { SetupNotice } from "@/components/setup-notice";
 import { SyncButton } from "@/app/campaigns/[id]/actions";
 import { ACTION_LABELS, safeQuery, sql } from "@/lib/queries";
@@ -15,7 +16,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
     const [mail] = await sql()`select * from mail_state where id = 1`;
     const [settings] = await sql()`select * from app_settings where id = 1`;
     const dnc = await sql()`select * from do_not_contact order by created_at desc limit 100`;
-    const logs = await sql()`select * from audit_logs order by created_at desc limit 50`;
+    const logs = await sql()`select * from audit_logs order by created_at desc limit 15`;
     const [jobs] = await sql()`select count(*) filter (where status = 'PENDING')::int as pending, count(*) filter (where status = 'FAILED')::int as failed,
       count(*) filter (where status = 'RUNNING')::int as running, min(run_at) filter (where status = 'PENDING') as next_run from scheduled_jobs`;
     const [stats] = await sql()`select count(*) filter (where direction = 'OUTBOUND' and status = 'ACCEPTED')::int as sent,
@@ -29,11 +30,11 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
 
   return (
     <>
-      <PageHeader title="Settings" description="Sender mailbox, background processing and negotiation rules." />
+      <PageHeader eyebrow="Settings" title="Studio settings" description="Your sending mailbox, the background engine and the negotiation rules." />
       <SetupNotice error={error} />
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
-          <CardHeader title="Mailbox" description="Creator emails are sent from this mailbox (SMTP) and replies are read from its inbox (IMAP). Each invitation gets its own plus-address for replies." />
+          <CardHeader icon={<IconTile size="sm" tone="coral"><Inbox className="h-4 w-4" /></IconTile>} title="Mailbox" description="Creator emails are sent from this mailbox (SMTP) and replies are read from its inbox (IMAP). Each invitation gets its own plus-address for replies." />
           <div className="px-4 py-3">
             <KV items={[
               ["Sender identity", <span key="e" className="font-mono">{env.mailUser() ?? "MAIL_USER not set"}</span>],
@@ -46,7 +47,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           </div>
         </Card>
         <Card>
-          <CardHeader title="Email processing" action={<SyncButton />} />
+          <CardHeader icon={<IconTile size="sm" tone="sky"><Activity className="h-4 w-4" /></IconTile>} title="Email processing" action={<SyncButton />} />
           <div className="px-4 py-3">
             <KV items={[
               ["Emails sent", data?.stats?.sent ?? 0], ["Queued / sending", data?.stats?.queued ?? 0],
@@ -59,11 +60,11 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           </div>
         </Card>
         <Card>
-          <CardHeader title="Reminders & negotiation" />
+          <CardHeader icon={<IconTile size="sm" tone="lavender"><SlidersHorizontal className="h-4 w-4" /></IconTile>} title="Reminders & negotiation" />
           {data?.settings ? <SettingsForm initial={data.settings} /> : <div className="px-4 py-3 text-xs text-ink-faint">Unavailable</div>}
         </Card>
         <Card>
-          <CardHeader title="Do-not-contact" description="Creators who asked not to be emailed. Enforced across every future campaign." />
+          <CardHeader icon={<IconTile size="sm" tone="butter"><ShieldOff className="h-4 w-4" /></IconTile>} title="Do-not-contact" description="Creators who asked not to be emailed. Enforced across every future campaign." />
           {data?.dnc?.length ? (
             <Table><thead><tr><Th>Email</Th><Th>Since</Th></tr></thead>
               <tbody>{data.dnc.map((d: any) => <tr key={d.id}><Td className="font-mono text-xs">{d.email_normalized}</Td><Td className="text-xs text-ink-soft">{dateTime(d.created_at)}</Td></tr>)}</tbody></Table>
@@ -71,7 +72,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
         </Card>
       </div>
       <Card className="mt-6">
-        <CardHeader title="Activity log" description="Last 50 audited actions." />
+        <CardHeader icon={<IconTile size="sm" tone="mint"><ListChecks className="h-4 w-4" /></IconTile>} title="Activity log" description="The 15 most recent audited actions." />
         <Table><thead><tr><Th>When</Th><Th>Action</Th><Th>Actor</Th><Th>Details</Th></tr></thead>
           <tbody>{(data?.logs ?? []).map((l: any) => (
             <tr key={l.id}><Td className="whitespace-nowrap text-xs text-ink-soft">{dateTime(l.created_at)}</Td><Td className="text-xs">{ACTION_LABELS[l.action] ?? l.action}</Td>

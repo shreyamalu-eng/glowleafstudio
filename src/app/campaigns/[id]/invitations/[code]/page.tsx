@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Card, CardHeader, KV, PageHeader, StatusBadge } from "@/components/ui";
+import { Card, CardHeader, KV, Orb, PageHeader, StatusBadge } from "@/components/ui";
 import { Conversation } from "@/components/conversation";
 import { SetupNotice } from "@/components/setup-notice";
 import { safeQuery, sql } from "@/lib/queries";
@@ -32,13 +32,14 @@ export default async function InvitationPage({ params }: { params: Promise<{ id:
   return (
     <>
       <PageHeader back={{ href: `/campaigns/${id}`, label: inv.cp_name }}
-        title={<span className="flex items-center gap-2"><span className="font-mono">{inv.invite_code}</span> {inv.creator_name} <StatusBadge status={inv.status} /></span>}
+        eyebrow={<span className="inline-flex items-center gap-2">{inv.invite_code} <StatusBadge status={inv.status} /></span>}
+        title={<span className="flex items-center gap-4"><Orb name={inv.creator_name} size={56} ring />{inv.creator_name}</span>}
         description={<span className="font-mono text-xs">{inv.creator_email}</span>} />
       <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
         <div className="space-y-6">
           <Card>
             <CardHeader title="Email conversation" description={inv.root_rfc_message_id ? <>Thread <span className="font-mono">{inv.root_rfc_message_id}</span> · replies to <span className="font-mono">+{inv.reply_token}</span></> : "Not sent yet"} />
-            <Conversation messages={creatorMsgs} />
+            <Conversation messages={creatorMsgs} creatorName={inv.creator_name} />
           </Card>
           {managerMsgs.length > 0 && <Card><CardHeader title="Manager escalation emails" /><Conversation messages={managerMsgs} /></Card>}
         </div>
@@ -74,7 +75,7 @@ export default async function InvitationPage({ params }: { params: Promise<{ id:
               {events.length === 0 && <li className="text-ink-faint">No events yet.</li>}
               {events.map((e: any) => (
                 <li key={e.id} className="flex gap-2">
-                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-forest/60" />
+                  <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-glow" />
                   <div><span className="font-mono font-medium">{e.event_type}</span>{e.fee ? <> · {inr(e.fee)}</> : null}
                     <div className="text-2xs text-ink-faint">{e.from_status} → {e.to_status} · {dateTime(e.created_at)}</div></div>
                 </li>
@@ -86,7 +87,7 @@ export default async function InvitationPage({ params }: { params: Promise<{ id:
               <CardHeader title="Scheduled & escalations" />
               <ul className="space-y-1.5 px-4 py-3 text-xs">
                 {jobs.map((j: any, i: number) => <li key={i}>{j.job_type.replace(/_/g, " ").toLowerCase()} · {dateTime(j.run_at)}</li>)}
-                {escalations.map((e: any) => <li key={e.id}><Link className="text-forest hover:underline" href={`/escalations/${e.id}`}>Escalation</Link> · <StatusBadge status={e.status} /> · {e.reason}</li>)}
+                {escalations.map((e: any) => <li key={e.id}><Link className="font-semibold text-glow hover:underline" href={`/escalations/${e.id}`}>Escalation</Link> · <StatusBadge status={e.status} /> · {e.reason}</li>)}
               </ul>
             </Card>
           )}
