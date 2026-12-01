@@ -184,10 +184,14 @@ export function validateWorkbook(buf: ArrayBuffer | Buffer | Uint8Array, opts: {
 
   const cSheet = findSheet(wb, "creators");
   const iSheet = findSheet(wb, "invitations");
-  if (!cSheet)
-    errors.push({ sheet: "Creators", row: null, field: null, message: `Missing sheet "Creators" (creator roster). Sheets found: ${wb.SheetNames.join(", ")}.` });
-  if (!iSheet)
-    errors.push({ sheet: "Invitations", row: null, field: null, message: `Missing sheet "Invitations" (campaign invitations). Sheets found: ${wb.SheetNames.join(", ")}.` });
+  const found = wb.SheetNames.map((n) => `"${n}"`).join(", ");
+  if (!cSheet && !iSheet)
+    errors.push({ sheet: "Workbook", row: null, field: null,
+      message: `This isn't a Glowleaf creator workbook. It needs exactly two sheets, "Creators" (the creator roster) and "Invitations" (the campaign invitations), but this file contains ${found}. Use the Glowleaf input template.` });
+  else if (!cSheet)
+    errors.push({ sheet: "Creators", row: null, field: null, message: `The "Creators" sheet (creator roster) is missing. This file contains ${found}; it needs "Creators" and "Invitations".` });
+  else if (!iSheet)
+    errors.push({ sheet: "Invitations", row: null, field: null, message: `The "Invitations" sheet (campaign invitations) is missing. This file contains ${found}; it needs "Creators" and "Invitations".` });
   if (!cSheet || !iSheet || cSheet === iSheet) {
     if (cSheet && cSheet === iSheet) errors.push({ sheet: cSheet, row: null, field: null, message: "Creators and Invitations must be separate sheets." });
     return fail();

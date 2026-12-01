@@ -27,7 +27,7 @@ describe("workbook validation", () => {
   it("2. blocks a workbook with a missing sheet", () => {
     const v = validateWorkbook(makeWorkbook({ Creators: [CREATORS_HEADER, ["C001", "A", "a@x.com", "", 1, 2]] }), TODAY);
     expect(v.ok).toBe(false);
-    expect(v.errors[0].message).toMatch(/Missing sheet "Invitations"/);
+    expect(v.errors[0].message).toMatch(/"Invitations" sheet \(campaign invitations\) is missing/);
   });
 
   it("3. blocks a creator with no email, naming row and field", () => {
@@ -88,6 +88,13 @@ describe("workbook validation", () => {
     const XLSX = require("xlsx");
     const xls = XLSX.write(XLSX.read(wb), { type: "buffer", bookType: "biff8" });
     expect(validateWorkbook(xls, TODAY).ok).toBe(true);
+  });
+
+  it("explains a workbook from a different template in one clear message", () => {
+    const v = validateWorkbook(makeWorkbook({ Guests: [["name"], ["A"]], Event: [["date"], ["2026-12-01"]] }), TODAY);
+    expect(v.ok).toBe(false);
+    expect(v.errors).toHaveLength(1);
+    expect(v.errors[0].message).toMatch(/needs exactly two sheets, "Creators".*"Invitations".*contains "Guests", "Event"/);
   });
 
   it("rejects non-Excel content and empty sheets without throwing", () => {
