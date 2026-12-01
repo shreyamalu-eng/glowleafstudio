@@ -9,7 +9,12 @@ export async function safeQuery<T>(fn: () => Promise<T>, fallback: T): Promise<{
   try {
     return { data: await fn(), error: null };
   } catch (e) {
-    return { data: fallback, error: (e as Error).message };
+    const msg = (e as Error).message ?? "";
+    console.error("query failed", msg);
+    // Show a safe summary only: raw driver errors can include parts of the connection string.
+    return { data: fallback, error: /ENOTFOUND|Invalid URL|invalid port|password|ECONNREFUSED|ETIMEDOUT|timeout|connect/i.test(msg)
+      ? "The database connection failed. Check DATABASE_URL in the deployment settings."
+      : "A database query failed. See the server logs for details." };
   }
 }
 
