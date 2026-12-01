@@ -79,7 +79,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
           </Card>
 
           <Card>
-            <CardHeader title="Creator outreach summary" description={summary ? `Sent once to ${summary.recipients.join(", ")} · ${summary.email_status === "ACCEPTED" ? `accepted by Gmail ${dateTime(summary.sent_at)}` : `email ${String(summary.email_status ?? "queued").toLowerCase()}`}` : "Sent automatically once every invitation has an outcome. Live preview:"} />
+            <CardHeader title="Creator outreach summary" description={summary ? `Sent once to ${summary.recipients.join(", ")} · ${summary.email_status === "ACCEPTED" ? `sent ${dateTime(summary.sent_at)}` : `email ${String(summary.email_status ?? "queued").toLowerCase()}`}` : "Sent automatically once every invitation has an outcome. Live preview:"} />
             <pre className="overflow-x-auto px-4 py-3 font-mono text-xs leading-6">{summary?.body ?? buildSummaryClient(invs)}</pre>
           </Card>
         </>

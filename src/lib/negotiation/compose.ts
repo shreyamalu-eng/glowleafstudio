@@ -24,7 +24,7 @@ export function formatDeadline(iso: string): string {
 }
 
 export function creatorSubject(b: Pick<BriefContext, "inviteCode" | "campaign">): string {
-  // Kept identical for every message in the thread so Gmail threads it on both sides; always starts with [INV-xxx].
+  // Kept identical for every message in the thread so mail clients thread it; always starts with [INV-xxx].
   return `[${b.inviteCode}] Glowleaf Creator Collaboration: ${b.campaign}`.replace(/[\r\n]+/g, " ");
 }
 

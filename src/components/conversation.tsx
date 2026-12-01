@@ -19,7 +19,7 @@ export function Conversation({ messages }: { messages: any[] }) {
               <StatusBadge status={m.status} />
               <span className="ml-auto text-2xs text-ink-faint">{dateTime(m.sent_at ?? m.received_at ?? m.created_at)}</span>
             </div>
-            <div className="mt-1 truncate text-2xs text-ink-faint">Subject: {m.subject}{m.gmail_message_id && <> · Gmail id <span className="font-mono">{m.gmail_message_id}</span></>}</div>
+            <div className="mt-1 truncate text-2xs text-ink-faint">Subject: {m.subject}{m.provider_message_id && <> · Resend id <span className="font-mono">{m.provider_message_id}</span></>}{m.delivery_status && <> · {m.delivery_status}</>}</div>
             <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-ink">{(inbound ? m.body_clean || m.body_text : m.body_text) || "(empty)"}</pre>
             {c && (
               <div className="mt-2 rounded-md border border-line bg-surface px-3 py-2 text-xs">

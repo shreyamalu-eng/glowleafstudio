@@ -1,4 +1,4 @@
-import { ButtonLink, Card, CardHeader, KV, Notice, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
+import { Card, CardHeader, KV, Notice, PageHeader, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { SetupNotice } from "@/components/setup-notice";
 import { SyncButton } from "@/app/campaigns/[id]/actions";
 import { ACTION_LABELS, safeQuery, sql } from "@/lib/queries";
@@ -12,61 +12,51 @@ export const dynamic = "force-dynamic";
 export default async function SettingsPage({ searchParams }: { searchParams: Promise<Record<string, string>> }) {
   const q = await searchParams;
   const { data, error } = await safeQuery(async () => {
-    const [acct] = await sql()`select email, status, scopes, history_id, watch_expiration, watch_status, last_sync_at, last_sync_error, last_push_at, updated_at
-      from email_accounts where provider = 'gmail' and status <> 'DISCONNECTED' order by updated_at desc limit 1`;
+    const [mail] = await sql()`select * from mail_state where id = 1`;
     const [settings] = await sql()`select * from app_settings where id = 1`;
     const dnc = await sql()`select * from do_not_contact order by created_at desc limit 100`;
     const logs = await sql()`select * from audit_logs order by created_at desc limit 50`;
     const [jobs] = await sql()`select count(*) filter (where status = 'PENDING')::int as pending, count(*) filter (where status = 'FAILED')::int as failed,
       count(*) filter (where status = 'RUNNING')::int as running, min(run_at) filter (where status = 'PENDING') as next_run from scheduled_jobs`;
-    const [mail] = await sql()`select count(*) filter (where direction = 'OUTBOUND' and status = 'ACCEPTED')::int as sent,
+    const [stats] = await sql()`select count(*) filter (where direction = 'OUTBOUND' and status = 'ACCEPTED')::int as sent,
+      count(*) filter (where direction = 'OUTBOUND' and delivery_status = 'delivered')::int as delivered,
       count(*) filter (where direction = 'OUTBOUND' and status in ('QUEUED','SENDING'))::int as queued,
       count(*) filter (where direction = 'OUTBOUND' and status in ('FAILED','BOUNCED'))::int as failed,
       count(*) filter (where direction = 'INBOUND')::int as received from email_messages`;
-    return { acct, settings, dnc, logs, jobs, mail };
+    return { mail, settings, dnc, logs, jobs, stats };
   }, null as any);
+  const domain = await safeDomainStatus();
 
-  const pubsub = Boolean(env.pubsubTopic());
-  const oauthReady = Boolean(env.googleClientId() && env.googleClientSecret());
-  const passcode = Boolean(process.env.ADMIN_PASSCODE);
   return (
     <>
       <PageHeader title="Settings" description="Sender mailbox, background processing and negotiation rules." />
       <SetupNotice error={error} />
-      {q.gmail === "connected" && <div className="mb-4"><Notice tone="good" title="Gmail connected">The agent will send from and read replies in this mailbox.</Notice></div>}
-      {q.gmail === "error" && <div className="mb-4"><Notice tone="error" title="Gmail connection failed">{q.reason}</Notice></div>}
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
-          <CardHeader title="Gmail connection" description="All creator emails are sent from, and replies read in, this one authenticated mailbox."
-            action={oauthReady ? (passcode ? (
-              <form action="/api/gmail/oauth/start" method="get" className="flex gap-1.5">
-                <input name="passcode" type="password" placeholder="Admin passcode" className="h-7 w-32 rounded-md border border-line px-2 text-xs" />
-                <button className="h-7 rounded-md bg-forest px-2.5 text-xs font-medium text-white">{data?.acct ? "Reconnect" : "Connect Gmail"}</button>
-              </form>) : <ButtonLink href="/api/gmail/oauth/start" size="sm" prefetch={false}>{data?.acct ? "Reconnect" : "Connect Gmail"}</ButtonLink>) : null} />
+          <CardHeader title="Email (Resend)" description="Invitations are sent from this address; each invitation gets its own reply address on the same domain." />
           <div className="px-4 py-3">
-            {!oauthReady && <div className="mb-3"><Notice tone="warn">GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not set. See README → Google Cloud.</Notice></div>}
-            {data?.acct ? (
-              <KV items={[
-                ["Sender identity", <span key="e" className="font-mono">{data.acct.email}</span>],
-                ["OAuth status", <StatusBadge key="s" status={data.acct.status} />],
-                ["Scopes", <span key="sc" className="text-xs">{String(data.acct.scopes ?? "").split(" ").filter((x: string) => x.includes("gmail")).map((x: string) => x.split("/").pop()).join(", ")}</span>],
-                ["Last inbox sync", <span key="ls">{timeAgo(data.acct.last_sync_at)}{data.acct.last_sync_error && <span className="block text-2xs text-red-700">{data.acct.last_sync_error}</span>}</span>],
-                ["History checkpoint", <span key="h" className="font-mono text-xs">{data.acct.history_id ?? "—"}</span>],
-                ["Push (Pub/Sub)", pubsub ? <span key="p">{data.acct.watch_status ?? "pending"} · renews before {dateTime(data.acct.watch_expiration)} · last push {timeAgo(data.acct.last_push_at)}</span> : "Not configured — polling every minute"],
-              ]} />
-            ) : <p className="text-[13px] text-ink-soft">No mailbox connected. Campaigns cannot launch until one is connected.</p>}
+            <KV items={[
+              ["Sender identity", <span key="e" className="font-mono">{env.emailFrom() ?? "EMAIL_FROM not set"}</span>],
+              ["Reply addresses", <span key="r" className="font-mono text-xs">{env.emailFrom() ? env.emailFrom()!.replace("@", "+<invite-token>@") : "—"}</span>],
+              ["Domain status", domain.status ? <StatusBadge key="d" status={domain.status === "verified" ? "CONNECTED" : "REAUTH_REQUIRED"} /> : <span key="d" className="text-xs">{domain.error ?? "—"}</span>],
+              ["Domain detail", <span key="dd" className="text-xs">{domain.status ? `${domain.name}: ${domain.status} · receiving ${domain.receiving ?? "?"}` : "—"}</span>],
+              ["API key", env.resendKey() ? "Configured (server only)" : "RESEND_API_KEY missing"],
+              ["Inbound webhook", <span key="w">{env.resendWebhookSecret() ? "Signature verification on" : "RESEND_WEBHOOK_SECRET missing (polling only)"} · last event {timeAgo(data?.mail?.last_webhook_at)} · {data?.mail?.webhook_events ?? 0} total</span>],
+              ["Polling fallback", <span key="p">last poll {timeAgo(data?.mail?.last_poll_at)}{data?.mail?.last_poll_error && <span className="block text-2xs text-red-700">{data.mail.last_poll_error}</span>}</span>],
+            ]} />
+            {domain.status && domain.status !== "verified" && <div className="mt-3"><Notice tone="warn">Campaigns can&apos;t launch until the sender domain is verified. Add its DNS records (README → Resend).</Notice></div>}
           </div>
         </Card>
         <Card>
           <CardHeader title="Email processing" action={<SyncButton />} />
           <div className="px-4 py-3">
             <KV items={[
-              ["Emails sent", data?.mail?.sent ?? 0], ["Queued / sending", data?.mail?.queued ?? 0], ["Failed / bounced", data?.mail?.failed ?? 0],
-              ["Replies received", data?.mail?.received ?? 0],
+              ["Emails sent", data?.stats?.sent ?? 0], ["Delivered", data?.stats?.delivered ?? 0], ["Queued / sending", data?.stats?.queued ?? 0],
+              ["Failed / bounced", data?.stats?.failed ?? 0], ["Replies received", data?.stats?.received ?? 0],
               ["Jobs pending", `${data?.jobs?.pending ?? 0}${data?.jobs?.next_run ? ` (next ${timeAgo(data.jobs.next_run)})` : ""}`],
               ["Jobs failed", data?.jobs?.failed ?? 0],
               ["Scheduler", env.cronSecret() ? "Supabase Cron → /api/cron/tick every minute" : "CRON_SECRET not set"],
-              ["AI model", env.anthropicKey() ? env.anthropicModel() : "ANTHROPIC_API_KEY missing"],
+              ["AI model", env.geminiKey() ? `Gemini · ${env.geminiModel()}` : "GEMINI_API_KEY missing"],
             ]} />
           </div>
         </Card>
@@ -92,4 +82,15 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
       </Card>
     </>
   );
+}
+
+async function safeDomainStatus(): Promise<{ name?: string; status?: string; receiving?: string; error?: string }> {
+  try {
+    const { senderConfig, resend } = await import("@/lib/email/resend");
+    const name = senderConfig().domain;
+    const d = (await resend.listDomains()).data.find((x) => x.name.toLowerCase() === name);
+    return d ? { name, status: d.status, receiving: d.capabilities?.receiving } : { error: `${name} is not added in Resend` };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
 }

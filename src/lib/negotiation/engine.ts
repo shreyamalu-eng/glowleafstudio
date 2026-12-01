@@ -25,11 +25,14 @@ export function isVagueOnly(text: string): boolean {
 /** Extracts rupee-like amounts from free text, e.g. "₹12,000", "12k", "Rs 13000", "1.2 lakh". */
 export function extractAmounts(text: string): number[] {
   const out: number[] = [];
-  const re = /(?:₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{2,3})+|\d+(?:\.\d+)?)\s*(k|thousand|lakh|lac|l)?\b/gi;
+  const re = /(₹|rs\.?|inr)?\s*(\d{1,3}(?:,\d{2,3})+|\d+(?:\.\d+)?)\s*(k|thousand|lakh|lac|l)?\b/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
-    let n = Number(m[1].replace(/,/g, ""));
-    const unit = (m[2] ?? "").toLowerCase();
+    const currency = Boolean(m[1]);
+    let n = Number(m[2].replace(/,/g, ""));
+    const unit = (m[3] ?? "").toLowerCase();
+    // A bare 4-digit 19xx/20xx with no currency or unit is a year ("15 December 2026", "15/12/2026"), not money.
+    if (!currency && !unit && /^(19|20)\d{2}$/.test(m[2])) continue;
     if (unit === "k" || unit === "thousand") n *= 1000;
     else if (unit === "lakh" || unit === "lac" || unit === "l") n *= 100000;
     if (Number.isFinite(n) && n >= 500) out.push(Math.round(n * 100) / 100);

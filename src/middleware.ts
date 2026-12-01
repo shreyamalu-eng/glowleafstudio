@@ -5,7 +5,7 @@ import { createServerClient } from "@supabase/ssr";
  * Optional sign-in gate (REQUIRE_AUTH=true). Off by default so the evaluation link opens without a login wall.
  * Machine endpoints (cron, Pub/Sub, OAuth callback, health) are always reachable and authenticate themselves.
  */
-const PUBLIC = [/^\/login/, /^\/auth\//, /^\/api\/cron\//, /^\/api\/gmail\/push/, /^\/api\/gmail\/oauth\/callback/, /^\/api\/health/, /^\/_next\//, /^\/favicon/];
+const PUBLIC = [/^\/login/, /^\/auth\//, /^\/api\/cron\//, /^\/api\/email\/webhook/, /^\/api\/health/, /^\/_next\//, /^\/favicon/];
 
 export async function middleware(req: NextRequest) {
   if (process.env.REQUIRE_AUTH !== "true") return NextResponse.next();

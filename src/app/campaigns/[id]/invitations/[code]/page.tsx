@@ -37,7 +37,7 @@ export default async function InvitationPage({ params }: { params: Promise<{ id:
       <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
         <div className="space-y-6">
           <Card>
-            <CardHeader title="Email conversation" description={inv.gmail_thread_id ? <>Gmail thread <span className="font-mono">{inv.gmail_thread_id}</span></> : "Not sent yet"} />
+            <CardHeader title="Email conversation" description={inv.root_rfc_message_id ? <>Thread <span className="font-mono">{inv.root_rfc_message_id}</span> · replies to <span className="font-mono">+{inv.reply_token}</span></> : "Not sent yet"} />
             <Conversation messages={creatorMsgs} />
           </Card>
           {managerMsgs.length > 0 && <Card><CardHeader title="Manager escalation emails" /><Conversation messages={managerMsgs} /></Card>}

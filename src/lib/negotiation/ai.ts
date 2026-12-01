@@ -1,19 +1,44 @@
 import "server-only";
-import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { env } from "@/lib/env";
 import { INTENTS, type Classification } from "./types";
 import { formatINR, formatDeadline, templateBody, validateDraft, type BriefContext, type CreatorEmailKind } from "./compose";
 
-let client: Anthropic | null = null;
-function anthropic(): Anthropic {
-  const key = env.anthropicKey();
-  if (!key) throw new AiUnavailableError("ANTHROPIC_API_KEY is not configured");
-  client ??= new Anthropic({ apiKey: key, maxRetries: 3, timeout: 60_000 });
-  return client;
-}
-
 export class AiUnavailableError extends Error {}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Gemini generateContent over REST, with retries on 429/5xx. Returns the concatenated text of the first candidate. */
+async function gemini(body: Record<string, unknown>, timeoutMs = 25_000): Promise<string> {
+  const key = env.geminiKey();
+  if (!key) throw new AiUnavailableError("GEMINI_API_KEY is not configured");
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.geminiModel())}:generateContent`;
+  // Low thinking keeps a classification at ~2s instead of ~20s, well inside serverless time limits.
+  const level = process.env.GEMINI_THINKING_LEVEL?.trim() || "low";
+  const gc = (body.generationConfig ?? {}) as Record<string, unknown>;
+  if (level !== "default") body = { ...body, generationConfig: { ...gc, thinkingConfig: { thinkingLevel: level } } };
+  for (let attempt = 0; ; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": key }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+    } catch (e) {
+      if (attempt < 2) { await sleep(800 * 2 ** attempt); continue; }
+      throw new AiUnavailableError(`Gemini request failed: ${(e as Error).message}`);
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) { await sleep(1000 * 2 ** attempt); continue; }
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: { message?: string }; promptFeedback?: { blockReason?: string };
+      candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+    };
+    if (!res.ok) throw new AiUnavailableError(`Gemini error ${res.status}: ${data.error?.message ?? "unknown"}`);
+    if (data.promptFeedback?.blockReason) throw new AiUnavailableError(`Gemini blocked the request: ${data.promptFeedback.blockReason}`);
+    const c = data.candidates?.[0];
+    const text = (c?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("").trim();
+    if (!text) throw new AiUnavailableError(`Gemini returned no text (finishReason ${c?.finishReason ?? "none"})`);
+    if (c?.finishReason && !["STOP", "MAX_TOKENS"].includes(c.finishReason)) throw new AiUnavailableError(`Gemini stopped: ${c.finishReason}`);
+    return text;
+  }
+}
 
 const ClassificationSchema = z.object({
   intent: z.enum(INTENTS),
@@ -28,6 +53,28 @@ const ClassificationSchema = z.object({
   reasoning_summary: z.string(),
   creator_question: z.string().nullable(),
 });
+
+/** Gemini responseSchema (OpenAPI subset) mirroring ClassificationSchema. */
+const GEMINI_CLASSIFICATION_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    intent: { type: "STRING", enum: [...INTENTS] },
+    requested_fee: { type: "NUMBER", nullable: true },
+    agreed_fee: { type: "NUMBER", nullable: true },
+    explicit_fee_acceptance: { type: "BOOLEAN" },
+    firm_commitment: { type: "BOOLEAN" },
+    additional_terms: { type: "ARRAY", items: { type: "STRING" } },
+    requires_escalation: { type: "BOOLEAN" },
+    escalation_reason: { type: "STRING", nullable: true },
+    confidence: { type: "NUMBER" },
+    reasoning_summary: { type: "STRING" },
+    creator_question: { type: "STRING", nullable: true },
+  },
+  required: ["intent", "requested_fee", "agreed_fee", "explicit_fee_acceptance", "firm_commitment", "additional_terms",
+    "requires_escalation", "escalation_reason", "confidence", "reasoning_summary", "creator_question"],
+  propertyOrdering: ["intent", "requested_fee", "agreed_fee", "explicit_fee_acceptance", "firm_commitment", "additional_terms",
+    "requires_escalation", "escalation_reason", "creator_question", "confidence", "reasoning_summary"],
+};
 
 const CLASSIFIER_SYSTEM = `You classify a creator's email reply in a brand-to-creator collaboration negotiation for Glowleaf, a skincare brand.
 You ONLY interpret the reply. You never decide outcomes, fees or statuses; a separate rules engine does that.
@@ -82,23 +129,11 @@ ${input.creatorEmail.slice(0, 6000)}
 
 Classify the creator's newest reply.`;
 
-  let res;
-  try {
-    res = await anthropic().messages.create({
-      model: env.anthropicModel(),
-      max_tokens: 4000,
-      system: CLASSIFIER_SYSTEM,
-      output_config: {
-        effort: "low",
-        format: { type: "json_schema", schema: z.toJSONSchema(ClassificationSchema, { target: "draft-7" }) as Record<string, unknown> },
-      },
-      messages: [{ role: "user", content: user }],
-    } as Anthropic.MessageCreateParamsNonStreaming);
-  } catch (e) {
-    throw new AiUnavailableError(`Anthropic request failed: ${(e as Error).message}`);
-  }
-  if (res.stop_reason === "refusal") throw new AiUnavailableError("Model declined to classify this message");
-  const text = res.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map((b) => b.text).join("");
+  const text = await gemini({
+    systemInstruction: { parts: [{ text: CLASSIFIER_SYSTEM }] },
+    contents: [{ role: "user", parts: [{ text: user }] }],
+    generationConfig: { temperature: 0, maxOutputTokens: 4096, responseMimeType: "application/json", responseSchema: GEMINI_CLASSIFICATION_SCHEMA },
+  });
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -156,16 +191,11 @@ export async function draftCreatorEmail(
 ): Promise<{ body: string; source: "ai" | "template"; rejection?: string }> {
   const fallback = templateBody(kind, brief, fee, { note: opts.note });
   // Templates are already precise for these; AI adds no value and adds risk.
-  if (["HOLDING", "INVITE", "REMINDER", "MANAGER_UPDATE"].includes(kind) || !env.anthropicKey()) return { body: fallback, source: "template" };
+  if (["HOLDING", "INVITE", "REMINDER", "MANAGER_UPDATE"].includes(kind) || !env.geminiKey()) return { body: fallback, source: "template" };
   try {
-    const res = await anthropic().messages.create({
-      model: env.anthropicModel(),
-      max_tokens: 3000,
-      system: DRAFTER_SYSTEM,
-      output_config: { effort: "low" },
-      messages: [{
-        role: "user",
-        content: `Action: ${ACTION_TEXT[kind]}
+    const body = (await gemini({
+      systemInstruction: { parts: [{ text: DRAFTER_SYSTEM }] },
+      contents: [{ role: "user", parts: [{ text: `Action: ${ACTION_TEXT[kind]}
 Fee you may mention: ${fee === null ? "NONE - mention no amount" : formatINR(fee)}
 Creator first name: ${brief.creatorName.split(/\s+/)[0]}
 Sender name: ${brief.senderName}
@@ -173,11 +203,9 @@ Brief facts: campaign "${brief.campaign}"${brief.product ? `, product "${brief.p
 ${opts.question ? `Their question: ${opts.question}\n` : ""}<creator_email>
 ${(opts.creatorMessage ?? "").slice(0, 3000)}
 </creator_email>
-Write the email body now.`,
-      }],
-    } as Anthropic.MessageCreateParamsNonStreaming);
-    if (res.stop_reason !== "end_turn") return { body: fallback, source: "template", rejection: `stop_reason ${res.stop_reason}` };
-    const body = res.content.filter((b): b is Anthropic.TextBlock => b.type === "text").map((b) => b.text).join("").trim();
+Write the email body now.` }] }],
+      generationConfig: { temperature: 0.4, maxOutputTokens: 2048 },
+    }, 30_000)).trim();
     const problem = validateDraft(kind, body, fee, opts.secrets ?? []);
     if (problem) return { body: fallback, source: "template", rejection: problem };
     return { body, source: "ai" };

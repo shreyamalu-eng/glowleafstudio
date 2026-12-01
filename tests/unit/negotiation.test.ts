@@ -154,6 +154,8 @@ describe("invariants", () => {
 
   it("extracts amounts in Indian formats", () => {
     expect(extractAmounts("₹1,20,000 or 12k or Rs. 13000 or 1.5 lakh")).toEqual([120000, 12000, 13000, 150000]);
+    expect(extractAmounts("Posting by 15 December 2026, deadline 15/12/2026")).toEqual([]);
+    expect(extractAmounts("₹2026 or Rs 2,026")).toEqual([2026, 2026]);
     expect(isVagueOnly("Sounds good")).toBe(true);
     expect(isVagueOnly("Sounds good, I agree to 10000")).toBe(false);
   });
