@@ -74,8 +74,8 @@ export default async function CampaignsPage({ searchParams }: { searchParams: Pr
                       <div className="mt-4 flex items-center justify-between">
                         <OrbStack names={c.creators} />
                         <div className="text-right">
-                          <div className="text-sm font-bold tabular">{inr(c.spend)}</div>
-                          <div className="whitespace-nowrap text-2xs text-ink-faint">{c.confirmed} confirmed{c.escalated ? ` · ${c.escalated} escalated` : ""}</div>
+                          <div className="text-sm font-bold tabular">{c.kind === "EVENT" ? `${c.confirmed}/${c.venue_capacity} seats` : inr(c.spend)}</div>
+                          <div className="whitespace-nowrap text-2xs text-ink-faint">{c.kind === "EVENT" ? "event RSVP" : `${c.confirmed} confirmed`}{c.escalated ? ` · ${c.escalated} escalated` : ""}</div>
                         </div>
                       </div>
                     </>

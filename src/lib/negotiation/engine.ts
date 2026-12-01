@@ -108,3 +108,60 @@ export function decide(state: NegotiationState, c: Classification, messageText: 
 
   return unclear(); // UNCLEAR, OTHER
 }
+
+/* ======================= Event RSVP rules (Guests + Event workbooks) ======================= */
+
+export interface RsvpState {
+  status: import("./types").InvitationStatus;
+  vip: boolean;
+  seatsLeft: number; // venue_capacity minus confirmed guests
+  clarificationCount: number;
+  questionCount: number;
+  inboundCount: number;
+  maxQuestions: number;
+  maxInboundTurns: number;
+}
+
+export type RsvpDecision =
+  | { type: "RSVP_YES"; next: "CONFIRMED"; email: "RSVP_CONFIRMED" }
+  | { type: "RSVP_NO"; next: "DECLINED"; email: "RSVP_DECLINED" }
+  | { type: "ASK_CLARIFICATION"; next: "CLARIFICATION"; email: "CLARIFICATION" }
+  | { type: "DECLINE_UNCLEAR"; next: "DECLINED"; email: "CLOSE_UNCLEAR" }
+  | { type: "ANSWER_QUESTION"; next: import("./types").InvitationStatus; email: "ANSWER_QUESTION" }
+  | { type: "ESCALATE"; category: "AT_CAPACITY" | "SPECIAL_REQUEST" | "TOO_MANY_TURNS"; reason: string; next: "ESCALATED"; email: "HOLDING" }
+  | { type: "OPT_OUT"; next: "DECLINED"; email: null }
+  | { type: "IGNORE"; reason: string; next: null; email: null };
+
+/**
+ * Deterministic RSVP decisions. "Yes" confirms only while seats remain; once the venue is full the host decides.
+ * Vague replies ("sounds fun", "maybe") are never a yes: one clarification, then declined.
+ */
+export function decideRsvp(state: RsvpState, c: import("./types").Classification, text: string): RsvpDecision {
+  if (c.intent === "OPT_OUT" || looksLikeOptOut(text)) return { type: "OPT_OUT", next: "DECLINED", email: null };
+  if (isTerminal(state.status) || state.status === "READY")
+    return { type: "IGNORE", reason: `Invitation is ${state.status}; no automated action on new replies.`, next: null, email: null };
+  if (c.intent === "OUT_OF_OFFICE") return { type: "IGNORE", reason: "Auto-reply / out of office.", next: null, email: null };
+  if (c.intent === "ADDITIONAL_TERMS" || c.additional_terms.length > 0 || c.requires_escalation) {
+    const what = c.additional_terms.length ? c.additional_terms.join("; ") : c.escalation_reason ?? "a request the invitation doesn't cover";
+    return { type: "ESCALATE", category: "SPECIAL_REQUEST", reason: `Guest asked for something the invitation doesn't cover: ${what}`, next: "ESCALATED", email: "HOLDING" };
+  }
+  if (state.inboundCount > state.maxInboundTurns)
+    return { type: "ESCALATE", category: "TOO_MANY_TURNS", reason: `Conversation exceeded ${state.maxInboundTurns} replies without a clear RSVP.`, next: "ESCALATED", email: "HOLDING" };
+  if (c.intent === "DECLINE") return { type: "RSVP_NO", next: "DECLINED", email: "RSVP_DECLINED" };
+
+  const unclear = (): RsvpDecision => state.clarificationCount === 0
+    ? { type: "ASK_CLARIFICATION", next: "CLARIFICATION", email: "CLARIFICATION" }
+    : { type: "DECLINE_UNCLEAR", next: "DECLINED", email: "CLOSE_UNCLEAR" };
+
+  if (c.intent === "ACCEPT") {
+    if (!c.explicit_fee_acceptance || isVagueOnly(text)) return unclear();
+    if (state.seatsLeft > 0) return { type: "RSVP_YES", next: "CONFIRMED", email: "RSVP_CONFIRMED" };
+    return { type: "ESCALATE", category: "AT_CAPACITY", next: "ESCALATED", email: "HOLDING",
+      reason: `${state.vip ? "VIP guest" : "Guest"} accepted, but the venue is already at capacity.` };
+  }
+  if (c.intent === "QUESTION") {
+    if (state.questionCount < state.maxQuestions) return { type: "ANSWER_QUESTION", next: state.status === "CONTACTED" ? "AWAITING_RESPONSE" : state.status, email: "ANSWER_QUESTION" };
+    return unclear();
+  }
+  return unclear(); // UNCLEAR, OTHER, COUNTEROFFER (no fees in an RSVP)
+}

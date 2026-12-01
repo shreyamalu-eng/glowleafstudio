@@ -35,8 +35,15 @@ const aiState = { down: false };
 vi.mock("@/lib/negotiation/ai", async (orig) => {
   const real = await orig<typeof import("@/lib/negotiation/ai")>();
   return { ...real, classifyReply: async (i: { creatorEmail: string; currentOffer: number }) => {
-    if (aiState.down) throw new real.AiUnavailableError("Anthropic request failed: 529 overloaded");
+    if (aiState.down) throw new real.AiUnavailableError("Gemini request failed: 503 overloaded");
     return fakeClassify(i.creatorEmail, i.currentOffer);
+  }, classifyRsvp: async (i: { guestEmail: string }) => {
+    const t = i.guestEmail.toLowerCase();
+    const base = fakeClassify("", 0);
+    if (/plus-one|bring my/.test(t)) return { ...base, intent: "ADDITIONAL_TERMS" as const, additional_terms: ["plus-one"] };
+    if (/can't make it|cannot/.test(t)) return { ...base, intent: "DECLINE" as const };
+    if (/yes, i'll attend|count me in/.test(t)) return { ...base, intent: "ACCEPT" as const, explicit_fee_acceptance: true };
+    return base;
   } };
 });
 
@@ -347,6 +354,56 @@ d("campaign workflow on PostgreSQL", () => {
     expect((await status("INV-001")).status).toBe("ESCALATED");
     expect((await sql`select status from email_messages where kind = 'INVITE'`)[0].status).toBe("BOUNCED");
     expect(box.sent.some((s) => s.subject === "ESCALATION [INV-001]")).toBe(true);
+  });
+
+  it("Guests + Event workbook: RSVPs, capacity enforced (even under concurrency), host escalation, summary", async () => {
+    const G = ["guest_id", "name", "email", "vip"];
+    const E = ["event_id", "event_name", "venue_capacity", "host_email", "reminder_gap_minutes", "rsvp_window_minutes"];
+    const r = await eng.createCampaignFromWorkbook(makeWorkbook({
+      Guests: [G, ["G1", "Asha Rao", "asha@x.example", "No"], ["G2", "Bina Shah", "bina@x.example", "Yes"], ["G3", "Chirag Jain", "chirag@x.example", "No"], ["G4", "Dev Patel", "dev@x.example", "No"]],
+      Event: [E, ["EV-01", "Annual Client Dinner", 1, "host@x.example", 15, 45]],
+    }), "BasilBrass.xlsx");
+    expect(r.ok).toBe(true);
+    const [camp] = await sql`select kind, name, reminder_after_minutes, cutoff_minutes, venue_capacity from campaigns where id = ${r.campaignId}`;
+    expect(camp).toMatchObject({ kind: "EVENT", name: "Annual Client Dinner", reminder_after_minutes: 15, cutoff_minutes: 45, venue_capacity: 1 });
+    await eng.launchCampaign(r.campaignId!);
+    await tick.processJobs(10_000);
+    expect(box.sent.map((x) => x.to)).toEqual(["bina@x.example"]); // VIP invited first
+    await dueNow("SEND_EMAIL");
+    await tick.processJobs(10_000);
+    expect(box.sent).toHaveLength(4);
+    expect(box.sent[0].subject).toBe("[G2] Invitation: Annual Client Dinner");
+    const [rem] = await sql`select extract(epoch from (run_at - now()))/60 as mins from scheduled_jobs where job_type = 'SEND_REMINDER' limit 1`;
+    expect(Number(rem.mins)).toBeGreaterThan(13); expect(Number(rem.mins)).toBeLessThan(16); // reminder_gap_minutes from the sheet
+
+    // two "yes" replies arrive at once for the last seat: exactly one is confirmed, the other goes to the host
+    box.reply(box.lastTo("bina@x.example"), "bina@x.example", "Yes, I'll attend!");
+    box.reply(box.lastTo("asha@x.example"), "asha@x.example", "Yes, I'll attend.");
+    box.reply(box.lastTo("chirag@x.example"), "chirag@x.example", "Sorry, I can't make it.");
+    await inbound.syncInbox();
+    await Promise.all([tick.processJobs(10_000), tick.processJobs(10_000)]);
+    await tick.processJobs(10_000);
+    const rows = await sql`select invite_code, status from invitations where campaign_id = ${r.campaignId} order by invite_code`;
+    const st = Object.fromEntries(rows.map((x: any) => [x.invite_code, x.status]));
+    expect([st.G1, st.G2].filter((x) => x === "CONFIRMED")).toHaveLength(1);
+    expect([st.G1, st.G2].filter((x) => x === "ESCALATED")).toHaveLength(1);
+    expect(st.G3).toBe("DECLINED");
+    const esc = box.sent.find((x) => x.subject.startsWith("ESCALATION ["));
+    expect(esc!.to).toBe("host@x.example");
+    expect(esc!.body).toMatch(/venue is already at capacity/);
+    expect(esc!.body).toMatch(/Venue capacity: 1 · confirmed so far: 1/);
+
+    // no reply from G4 → NO_RESPONSE at the RSVP window → one summary to the host
+    await dueNow("CAMPAIGN_CUTOFF");
+    await tick.processJobs(10_000); await tick.processJobs(10_000);
+    const sum = box.sent.filter((x) => x.subject === "Creator outreach summary");
+    expect(sum).toHaveLength(1);
+    expect(sum[0].to).toBe("host@x.example");
+    const lines = sum[0].body.split("\n").sort();
+    expect(lines).toHaveLength(4);
+    expect(lines).toContain("G3 | DECLINED | -");
+    expect(lines).toContain("G4 | NO_RESPONSE | -");
+    expect(lines.filter((l) => / \| CONFIRMED \| -$/.test(l))).toHaveLength(1);
   });
 
   it("the database itself rejects fees above the cap and illegal status transitions", async () => {

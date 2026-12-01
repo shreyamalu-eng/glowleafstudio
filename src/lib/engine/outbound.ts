@@ -10,18 +10,18 @@ import { isTerminal, type InvitationStatus } from "@/lib/negotiation/types";
 type Sql = any;
 
 export const CREATOR_KINDS = ["INVITE", "REMINDER", "CONFIRMATION", "PROPOSE_FEE", "COUNTER_MAX", "DECLINE_OVER_MAX", "DECLINE_ACK",
-  "CLARIFICATION", "CLOSE_UNCLEAR", "ANSWER_QUESTION", "HOLDING", "MANAGER_UPDATE"];
+  "CLARIFICATION", "CLOSE_UNCLEAR", "ANSWER_QUESTION", "HOLDING", "MANAGER_UPDATE", "RSVP_CONFIRMED", "RSVP_DECLINED", "HOST_UPDATE"];
 
 /** Queues a creator-facing email in the invitation's thread. Recipient is always the roster address. */
 export async function queueCreatorEmail(sql: Sql, inv: { id: string; campaign_id: string; subject: string | null; creator_email: string },
-  kind: string, subject: string, body: string, opts: { allowAfterTerminal?: boolean; idempotencyKey?: string } = {}) {
+  kind: string, subject: string, body: string, opts: { allowAfterTerminal?: boolean; idempotencyKey?: string; runAt?: Date } = {}) {
   const [m] = await sql`
     insert into email_messages (campaign_id, invitation_id, direction, kind, status, to_emails, subject, body_text, idempotency_key, allow_after_terminal)
     values (${inv.campaign_id}, ${inv.id}, 'OUTBOUND', ${kind}, 'QUEUED', ${[inv.creator_email]}, ${subject}, ${body},
             ${opts.idempotencyKey ?? `${kind}:${inv.id}:${crypto.randomUUID()}`}, ${opts.allowAfterTerminal ?? false})
     on conflict (idempotency_key) do nothing
     returning id`;
-  if (m) await enqueue(sql, { type: "SEND_EMAIL", campaignId: inv.campaign_id, invitationId: inv.id, messageId: m.id, dedupeKey: `send:${m.id}`, maxAttempts: 20 });
+  if (m) await enqueue(sql, { type: "SEND_EMAIL", campaignId: inv.campaign_id, invitationId: inv.id, messageId: m.id, dedupeKey: `send:${m.id}`, maxAttempts: 20, runAt: opts.runAt });
   return m?.id as string | undefined;
 }
 
@@ -124,6 +124,9 @@ async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "no
 
 async function markAccepted(sql: Sql, m: any, providerId: string, rfcId: string | null, sender: string, replyTo: string) {
   const settings = await getSettings();
+  // Each campaign carries its own reminder timing (event workbooks set it via reminder_gap_minutes).
+  const [camp] = m.campaign_id ? await sql`select reminder_after_minutes from campaigns where id = ${m.campaign_id}` : [null];
+  const reminderMinutes = Number(camp?.reminder_after_minutes ?? settings.reminder_after_minutes);
   await sql.begin(async (tx: Sql) => {
     await tx`update email_messages set status = 'ACCEPTED', provider_message_id = ${providerId}, rfc_message_id = ${rfcId},
       from_email = ${sender}, sent_at = now(), error = null where id = ${m.id}`;
@@ -132,13 +135,13 @@ async function markAccepted(sql: Sql, m: any, providerId: string, rfcId: string 
         last_outbound_at = now() where id = ${m.invitation_id}`;
       if (m.kind === "INVITE") {
         const [inv] = await tx`update invitations set status = 'CONTACTED', contacted_at = now(), current_offer = standard_fee,
-          next_action = 'REMINDER', next_action_at = now() + make_interval(mins => ${settings.reminder_after_minutes})
+          next_action = 'REMINDER', next_action_at = now() + make_interval(mins => ${reminderMinutes})
           where id = ${m.invitation_id} and status = 'READY' returning id, campaign_id`;
         if (inv) {
           await tx`insert into negotiation_events (invitation_id, event_type, from_status, to_status, fee, details)
             select id, 'INITIAL_OFFER', 'READY', 'CONTACTED', standard_fee, '{}'::jsonb from invitations where id = ${m.invitation_id}`;
           await enqueue(tx, { type: "SEND_REMINDER", campaignId: inv.campaign_id, invitationId: m.invitation_id,
-            runAt: new Date(Date.now() + settings.reminder_after_minutes * 60_000), dedupeKey: `reminder:${m.invitation_id}` });
+            runAt: new Date(Date.now() + reminderMinutes * 60_000), dedupeKey: `reminder:${m.invitation_id}` });
         }
       }
       if (m.kind === "REMINDER") await tx`update invitations set next_action = 'CUTOFF', next_action_at = (select cutoff_at from campaigns where id = ${m.campaign_id}) where id = ${m.invitation_id}`;

@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx";
+import { isEventWorkbook, validateEventWorkbook } from "./event";
 
 export interface ValidationIssue {
   sheet: string;
@@ -13,8 +14,9 @@ export interface CreatorRow {
   name: string;
   email: string;
   niche: string | null;
-  standardFee: number;
-  maxFee: number;
+  standardFee: number | null; // null for Event RSVP workbooks (no fees)
+  maxFee: number | null;
+  vip?: boolean;
 }
 
 export interface InvitationRow {
@@ -28,8 +30,20 @@ export interface InvitationRow {
   managerEmail: string;
 }
 
+export interface EventInfo {
+  eventId: string;
+  name: string;
+  capacity: number;
+  hostEmail: string;
+  reminderGapMinutes: number;
+  rsvpWindowMinutes: number;
+}
+
 export interface WorkbookValidation {
   ok: boolean;
+  /** CREATOR = Creators/Invitations fee-negotiation workbook; EVENT = Guests/Event RSVP workbook. */
+  kind: "CREATOR" | "EVENT";
+  event?: EventInfo | null;
   errors: ValidationIssue[];
   warnings: ValidationIssue[];
   creators: CreatorRow[];
@@ -38,10 +52,11 @@ export interface WorkbookValidation {
     creatorCount: number;
     invitationCount: number;
     campaigns: string[];
-    standardBudget: number;
-    maxBudget: number;
+    standardBudget: number | null;
+    maxBudget: number | null;
     managers: string[];
-    recipients: { inviteCode: string; creatorRef: string; name: string; email: string; standardFee: number; maxFee: number }[];
+    recipients: { inviteCode: string; creatorRef: string; name: string; email: string; standardFee: number | null; maxFee: number | null; vip?: boolean }[];
+    event?: EventInfo;
   } | null;
 }
 
@@ -239,7 +254,7 @@ function readSheet(ws: XLSX.WorkSheet, fields: FieldSpec[], sheetName: string, e
 export function validateWorkbook(buf: ArrayBuffer | Buffer | Uint8Array, opts: { today?: string } = {}): WorkbookValidation {
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
-  const fail = (): WorkbookValidation => ({ ok: false, errors, warnings, creators: [], invitations: [], preview: null });
+  const fail = (): WorkbookValidation => ({ ok: false, kind: "CREATOR", errors, warnings, creators: [], invitations: [], preview: null });
 
   let wb: XLSX.WorkBook;
   try {
@@ -248,6 +263,8 @@ export function validateWorkbook(buf: ArrayBuffer | Buffer | Uint8Array, opts: {
     errors.push({ sheet: "-", row: null, field: null, message: "The file could not be read as an Excel workbook (.xlsx or .xls)." });
     return fail();
   }
+  // Guests + Event workbooks (event RSVP format) are a fixed, first-class input.
+  if (wb.SheetNames?.length && isEventWorkbook(wb)) return validateEventWorkbook(wb, opts);
   if (!wb.SheetNames?.length) {
     errors.push({ sheet: "-", row: null, field: null, message: "The workbook contains no sheets." });
     return fail();
@@ -348,20 +365,20 @@ export function validateWorkbook(buf: ArrayBuffer | Buffer | Uint8Array, opts: {
     }
   }
 
-  if (errors.length) return { ok: false, errors, warnings, creators, invitations, preview: null };
+  if (errors.length) return { ok: false, kind: "CREATOR", errors, warnings, creators, invitations, preview: null };
 
   const recipients = invitations.map((i) => {
     const c = byRef.get(i.creatorRef.toUpperCase())!;
     return { inviteCode: i.inviteCode, creatorRef: c.creatorRef, name: c.name, email: c.email, standardFee: c.standardFee, maxFee: c.maxFee };
   });
   return {
-    ok: true, errors, warnings, creators, invitations,
+    ok: true, kind: "CREATOR", errors, warnings, creators, invitations,
     preview: {
       creatorCount: new Set(recipients.map((r) => r.creatorRef)).size,
       invitationCount: invitations.length,
       campaigns: [...new Set(invitations.map((i) => i.campaign))],
-      standardBudget: recipients.reduce((s, r) => s + r.standardFee, 0),
-      maxBudget: recipients.reduce((s, r) => s + r.maxFee, 0),
+      standardBudget: recipients.reduce((s, r) => s + (r.standardFee ?? 0), 0),
+      maxBudget: recipients.reduce((s, r) => s + (r.maxFee ?? 0), 0),
       managers: [...new Set(invitations.map((i) => i.managerEmail.toLowerCase()))],
       recipients,
     },

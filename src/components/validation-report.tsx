@@ -28,7 +28,32 @@ export function ValidationReport({ validation, doNotContact = [] }: { validation
           These creators previously opted out and will not be emailed; their invitations will be recorded as DECLINED: {doNotContact.join(", ")}
         </Notice>
       )}
-      {ok && preview && (
+      {ok && preview && preview.event && (
+        <>
+          <Card className="grid grid-cols-2 divide-x divide-line sm:grid-cols-5">
+            <Stat label="Event" value={<span className="text-lg">{preview.event.name}</span>} hint={preview.event.eventId} />
+            <Stat label="Guests" value={preview.invitationCount} hint={`${preview.recipients.filter((r: any) => r.vip).length} VIP`} />
+            <Stat label="Seats" value={preview.event.capacity} />
+            <Stat label="Reminder after" value={`${preview.event.reminderGapMinutes}m`} hint={`RSVP window ${preview.event.rsvpWindowMinutes}m`} />
+            <Stat label="Host" value={<span className="text-sm">{preview.event.hostEmail}</span>} hint="gets escalations + summary" />
+          </Card>
+          <Card>
+            <CardHeader title="Guests" description="Each guest gets their own invitation at the exact address below. VIPs are invited first; once the venue is full, further yeses go to the host." />
+            <Table>
+              <thead><tr><Th>Invite</Th><Th>Guest</Th><Th>Email (recipient)</Th><Th>VIP</Th></tr></thead>
+              <tbody>{preview.recipients.map((r: any) => (
+                <tr key={r.inviteCode}>
+                  <Td><span className="rounded-full bg-muted px-2.5 py-1 font-mono text-2xs font-semibold">{r.inviteCode}</span></Td>
+                  <Td className="font-semibold">{r.name}</Td>
+                  <Td className="font-mono text-xs">{r.email}{doNotContact.includes(r.email.toLowerCase()) && <span className="ml-2 text-2xs text-glow-700">do not contact</span>}</Td>
+                  <Td>{r.vip ? <span className="rounded-full bg-butter px-2.5 py-1 text-2xs font-bold text-[#8A5A00]">VIP</span> : <span className="text-ink-faint">—</span>}</Td>
+                </tr>
+              ))}</tbody>
+            </Table>
+          </Card>
+        </>
+      )}
+      {ok && preview && !preview.event && (
         <>
           <Card className="grid grid-cols-2 divide-x divide-line sm:grid-cols-5">
             <Stat label="Creators" value={preview.creatorCount} />

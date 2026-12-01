@@ -36,6 +36,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
   const spend = invs.filter((i: any) => i.status === "CONFIRMED").reduce((s: number, i: any) => s + Number(i.agreed_fee), 0);
 
   const pct = invs.length ? Math.round((done / invs.length) * 100) : 0;
+  const isEvent = c.kind === "EVENT";
   return (
     <>
       <PageHeader back={{ href: "/campaigns", label: "Campaigns" }} eyebrow={<span className="inline-flex items-center gap-2">Campaign <StatusBadge status={c.status} /></span>}
@@ -44,7 +45,9 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
         action={c.status === "READY" ? <LaunchButton campaignId={c.id} count={invs.length} /> : ["ACTIVE", "FINALIZING"].includes(c.status) ? <SyncButton /> : null} />
 
       {c.status === "VALIDATION_FAILED" && <div className="mb-5"><Notice tone="error" title="This workbook was rejected">Nothing was sent to any creator. <Link href="/campaigns/new" className="font-semibold underline">Upload a corrected workbook</Link>.</Notice></div>}
-      {c.status === "READY" && <div className="mb-5"><Notice tone="info" title="Ready to launch">Review the recipients below. Launching sends each creator their invitation at the standard fee, schedules one reminder after {c.reminder_after_minutes} minutes, and closes the campaign {c.cutoff_minutes} minutes after launch.</Notice></div>}
+      {c.status === "READY" && <div className="mb-5"><Notice tone="info" title="Ready to launch">{isEvent
+        ? <>Review the guests below. Launching invites every guest (VIPs first), sends one reminder after {c.reminder_after_minutes} minutes, and closes RSVPs {c.cutoff_minutes} minutes after launch. Confirmations stop at {c.venue_capacity} seats; after that the host decides.</>
+        : <>Review the recipients below. Launching sends each creator their invitation at the standard fee, schedules one reminder after {c.reminder_after_minutes} minutes, and closes the campaign {c.cutoff_minutes} minutes after launch.</>}</Notice></div>}
 
       {c.status === "VALIDATION_FAILED" || c.status === "READY" ? <ValidationReport validation={v} doNotContact={dnc} /> : (
         <>
@@ -62,7 +65,9 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
                 </div>
               ))}
               <div className="rounded-3xl bg-white/80 px-5 py-4 backdrop-blur">
-                <div className="text-[26px] font-bold leading-none tabular">{inr(spend)}</div><div className="mt-1.5 text-xs font-medium text-ink-faint">Confirmed spend{c.completed_at ? ` · ${duration(c.launched_at, c.completed_at)}` : ""}</div>
+                {isEvent
+                  ? <><div className="text-[26px] font-bold leading-none tabular">{count("CONFIRMED")}<span className="text-base text-ink-faint">/{c.venue_capacity}</span></div><div className="mt-1.5 text-xs font-medium text-ink-faint">Seats filled</div></>
+                  : <><div className="text-[26px] font-bold leading-none tabular">{inr(spend)}</div><div className="mt-1.5 text-xs font-medium text-ink-faint">Confirmed spend{c.completed_at ? ` · ${duration(c.launched_at, c.completed_at)}` : ""}</div></>}
               </div>
             </div>
           </div>
@@ -70,7 +75,7 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
           <Card className="mb-5">
             <CardHeader title="Invitation tracker" description="Each row is an independent email conversation, so open one to read the thread." />
             <Table>
-              <thead><tr><Th>Creator</Th><Th>Invite</Th><Th>Status</Th><Th className="text-right">Standard</Th><Th className="text-right">On the table</Th><Th className="text-right">Agreed</Th><Th>Emails</Th><Th>Last activity</Th></tr></thead>
+              <thead><tr><Th>{isEvent ? "Guest" : "Creator"}</Th><Th>Invite</Th><Th>Status</Th>{isEvent ? <Th>VIP</Th> : <><Th className="text-right">Standard</Th><Th className="text-right">On the table</Th><Th className="text-right">Agreed</Th></>}<Th>Emails</Th><Th>Last activity</Th></tr></thead>
               <tbody>{invs.map((i: any) => (
                 <tr key={i.id} className="group">
                   <Td>
@@ -81,9 +86,10 @@ export default async function CampaignPage({ params }: { params: Promise<{ id: s
                   </Td>
                   <Td><span className="rounded-full bg-muted px-2.5 py-1 font-mono text-2xs font-semibold">{i.invite_code}</span></Td>
                   <Td><StatusBadge status={i.status} />{i.invite_status === "FAILED" && <div className="mt-1 text-2xs text-glow-700">send failing, retrying</div>}{i.outcome_reason && ["DECLINED", "NO_RESPONSE", "ESCALATED"].includes(i.status) && <div className="mt-1 max-w-[220px] truncate text-2xs text-ink-faint" title={i.outcome_reason}>{i.outcome_reason}</div>}</Td>
+                  {isEvent ? <Td>{i.vip ? <span className="rounded-full bg-butter px-2.5 py-1 text-2xs font-bold text-[#8A5A00]">VIP</span> : <span className="text-ink-faint">—</span>}</Td> : <>
                   <Td className="text-right tabular text-ink-faint">{inr(i.standard_fee)}</Td>
                   <Td className="text-right tabular">{inr(i.current_offer)}{i.max_counter_sent && <div className="text-2xs text-ink-faint">max counter sent</div>}</Td>
-                  <Td className="text-right text-[15px] font-bold tabular">{i.status === "CONFIRMED" ? inr(i.agreed_fee) : <span className="text-ink-faint">—</span>}</Td>
+                  <Td className="text-right text-[15px] font-bold tabular">{i.status === "CONFIRMED" ? inr(i.agreed_fee) : <span className="text-ink-faint">—</span>}</Td></>}
                   <Td className="whitespace-nowrap text-xs text-ink-soft tabular">{i.sent} out · {i.replies} in</Td>
                   <Td className="whitespace-nowrap text-xs text-ink-faint">{timeAgo(i.last_inbound_at ?? i.last_outbound_at ?? i.updated_at)}</Td>
                 </tr>

@@ -6,7 +6,7 @@ import { audit, cancelInvitationJobs, enqueue } from "./queue";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Sql = any;
 
-export type EscalationCategory = "ADDITIONAL_TERMS" | "DELIVERY_FAILURE" | "UNEXPECTED_SENDER" | "TOO_MANY_TURNS" | "AI_UNAVAILABLE" | "OTHER";
+export type EscalationCategory = "ADDITIONAL_TERMS" | "DELIVERY_FAILURE" | "UNEXPECTED_SENDER" | "TOO_MANY_TURNS" | "AI_UNAVAILABLE" | "AT_CAPACITY" | "SPECIAL_REQUEST" | "OTHER";
 
 /** Creates the escalation, moves the invitation to ESCALATED, and queues the separate manager email. Runs inside a transaction. */
 export async function createEscalation(tx: Sql, invitationId: string, e: {
@@ -14,7 +14,9 @@ export async function createEscalation(tx: Sql, invitationId: string, e: {
   ai?: Record<string, unknown> | null; inboundMessageId?: string | null;
 }) {
   const [inv] = await tx`
-    select i.*, c.name as creator_name, c.email as creator_email, c.creator_ref from invitations i join creators c on c.id = i.creator_id
+    select i.*, c.name as creator_name, c.email as creator_email, c.creator_ref, cp.kind as campaign_kind, cp.venue_capacity,
+      (select count(*)::int from invitations x where x.campaign_id = i.campaign_id and x.status = 'CONFIRMED') as confirmed_count
+    from invitations i join creators c on c.id = i.creator_id join campaigns cp on cp.id = i.campaign_id
     where i.id = ${invitationId} for update`;
   if (!inv) return null;
   if (inv.status !== "ESCALATED") await tx`update invitations set status = 'ESCALATED', outcome_reason = ${e.reason.slice(0, 500)},
@@ -40,7 +42,18 @@ export async function createEscalation(tx: Sql, invitationId: string, e: {
   const feeDiscussion = inv.agreed_fee ? `Agreed ${formatINR(Number(inv.agreed_fee))}` :
     inv.current_offer ? `Current offer on the table: ${formatINR(Number(inv.current_offer))}${inv.max_counter_sent ? " (maximum counteroffer already made)" : ""}` : "No fee discussed yet";
   const link = `${env.appUrl()}/escalations/${esc.id}`;
-  const body = [
+  const isEvent = inv.campaign_kind === "EVENT";
+  const commercial = isEvent
+    ? [`Guest: ${inv.creator_name} (${inv.creator_ref}, ${inv.creator_email})${inv.vip ? " · VIP" : ""}`, `Event: ${inv.campaign_name}`,
+       `Venue capacity: ${inv.venue_capacity ?? "-"} · confirmed so far: ${inv.confirmed_count}`]
+    : null;
+  const body = isEvent ? [
+    `An RSVP needs your decision. Automated replies to this guest are paused until you decide.`,
+    ``, `Invite ID: ${inv.invite_code}`, ...commercial!, ``, `Reason for escalation: ${e.reason}`, ``,
+    `Guest's message:`, e.creatorMessage ? e.creatorMessage.split("\n").map((l) => `> ${l}`).join("\n") : "(no message)", ``,
+    `Conversation summary:`, ...(summaryLines.length ? summaryLines : ["- No messages exchanged yet"]), ``,
+    `Decision required: ${e.decisionRequired}`, ``, `Review and decide: ${link}`,
+  ].join("\n") : [
     `An invitation needs your decision. Automated negotiation for this creator is paused until you decide.`,
     ``,
     `Invite ID: ${inv.invite_code}`,

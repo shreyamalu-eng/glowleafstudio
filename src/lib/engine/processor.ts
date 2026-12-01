@@ -1,8 +1,8 @@
 import "server-only";
 import { db } from "@/lib/db";
-import { AiUnavailableError, classifyReply, draftCreatorEmail } from "@/lib/negotiation/ai";
-import { creatorSubject, type BriefContext, type CreatorEmailKind } from "@/lib/negotiation/compose";
-import { decide, looksLikeOptOut } from "@/lib/negotiation/engine";
+import { AiUnavailableError, classifyReply, classifyRsvp, draftCreatorEmail } from "@/lib/negotiation/ai";
+import { creatorSubject, eventTemplate, type BriefContext, type CreatorEmailKind, type EventBrief, type EventEmailKind } from "@/lib/negotiation/compose";
+import { decide, decideRsvp, looksLikeOptOut, type RsvpDecision } from "@/lib/negotiation/engine";
 import { isTerminal, transitionAllowed, type Classification, type Decision, type InvitationStatus } from "@/lib/negotiation/types";
 import { acquireLease, audit, cancelInvitationJobs, enqueue, getSettings, InvitationBusy, releaseLease } from "./queue";
 export { InvitationBusy };
@@ -16,9 +16,15 @@ type Sql = any;
 const iso = (d: unknown) => (d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10));
 
 export async function loadInvitation(sql: Sql, id: string) {
-  const [inv] = await sql`select i.*, c.name as creator_name, c.email as creator_email, c.creator_ref, cp.status as campaign_status, cp.cutoff_at
+  const [inv] = await sql`select i.*, c.name as creator_name, c.email as creator_email, c.creator_ref, cp.status as campaign_status, cp.cutoff_at,
+      cp.kind as campaign_kind, cp.venue_capacity, cp.name as cp_name
     from invitations i join creators c on c.id = i.creator_id join campaigns cp on cp.id = i.campaign_id where i.id = ${id}`;
   return inv;
+}
+
+export function eventBriefFor(inv: any, campaign: { name: string; cutoff_at: Date | string | null }, senderName: string): EventBrief {
+  return { inviteCode: inv.invite_code, guestName: inv.creator_name, eventName: inv.campaign_name ?? campaign.name,
+    rsvpBy: campaign.cutoff_at ? new Date(campaign.cutoff_at) : null, senderName };
 }
 
 export function briefFor(inv: any, senderName: string): BriefContext {
@@ -121,6 +127,8 @@ export async function processInbound(messageId: string, opts: { forceEscalateRea
       });
       return "late";
     }
+
+    if (inv.campaign_kind === "EVENT") return await processRsvp(sql, inv, msg, text, state, settings, markProcessed, opts);
 
     // ---- interpret (AI) ----
     const [lastOut] = await sql`select body_text from email_messages where invitation_id = ${inv.id} and direction = 'OUTBOUND'
@@ -229,3 +237,97 @@ export async function processInbound(messageId: string, opts: { forceEscalateRea
 }
 
 export { AiUnavailableError };
+
+
+const RSVP_DECISION_REQUIRED: Record<string, string> = {
+  AT_CAPACITY: "The venue is full. Decide whether to make room for this guest (approve) or tell them the event is at capacity (close).",
+  SPECIAL_REQUEST: "Decide whether to grant the guest's request. Approve to confirm on that basis, decline the request to keep the original invitation, or close the RSVP.",
+  TOO_MANY_TURNS: "Review the conversation and decide whether to follow up personally or close the RSVP.",
+  AI_UNAVAILABLE: "The reply could not be interpreted automatically. Read it and decide how to proceed.",
+};
+
+/** Event RSVP turn: classify (AI) → decideRsvp (rules, capacity-aware) → persist + reply. */
+async function processRsvp(sql: Sql, inv: any, msg: any, text: string, state: any, settings: any,
+  markProcessed: (tx: Sql, status: "PROCESSED" | "IGNORED", classification: unknown, note?: string) => Promise<unknown>,
+  opts: { forceEscalateReason?: string }): Promise<string> {
+  const messageId = msg.id as string;
+  const [lastOut] = await sql`select body_text from email_messages where invitation_id = ${inv.id} and direction = 'OUTBOUND'
+    and status = 'ACCEPTED' and kind not in ('ESCALATION','SUMMARY','HOST_NOTICE') order by sent_at desc limit 1`;
+  const [{ confirmed }] = await sql`select count(*)::int as confirmed from invitations where campaign_id = ${inv.campaign_id} and status = 'CONFIRMED'`;
+  const rstate = { status: state.status, vip: Boolean(inv.vip), seatsLeft: Number(inv.venue_capacity ?? 0) - confirmed,
+    clarificationCount: state.clarificationCount, questionCount: state.questionCount, inboundCount: state.inboundCount,
+    maxQuestions: state.maxQuestions, maxInboundTurns: state.maxInboundTurns };
+
+  let classification: Classification;
+  let decision: RsvpDecision | { type: "ESCALATE"; category: "AI_UNAVAILABLE"; reason: string; next: "ESCALATED"; email: null };
+  if (opts.forceEscalateReason) {
+    classification = { intent: "OTHER", requested_fee: null, agreed_fee: null, explicit_fee_acceptance: false, firm_commitment: false, additional_terms: [],
+      requires_escalation: true, escalation_reason: opts.forceEscalateReason, confidence: 0, reasoning_summary: opts.forceEscalateReason, creator_question: null };
+    decision = looksLikeOptOut(text) ? { type: "OPT_OUT", next: "DECLINED", email: null }
+      : { type: "ESCALATE", category: "AI_UNAVAILABLE", reason: opts.forceEscalateReason, next: "ESCALATED", email: null };
+  } else {
+    classification = await classifyRsvp({ guestEmail: text, eventName: inv.campaign_name, lastOutbound: lastOut?.body_text ?? null });
+    decision = decideRsvp(rstate, classification, text);
+  }
+  const brief = eventBriefFor(inv, { name: inv.cp_name, cutoff_at: inv.cutoff_at }, settings.sender_display_name);
+  const target = { id: inv.id, campaign_id: inv.campaign_id, subject: inv.subject, creator_email: inv.creator_email };
+
+  await sql.begin(async (tx: Sql) => {
+    // Lock the campaign so concurrent "yes" replies can never over-fill the venue.
+    const [camp] = await tx`select venue_capacity from campaigns where id = ${inv.campaign_id} for update`;
+    const [cur] = await tx`select status from invitations where id = ${inv.id} for update`;
+    if (cur.status !== inv.status) throw new InvitationBusy("state changed during processing");
+    if (decision.type === "RSVP_YES") {
+      const [{ n }] = await tx`select count(*)::int as n from invitations where campaign_id = ${inv.campaign_id} and status = 'CONFIRMED'`;
+      if (n >= Number(camp.venue_capacity ?? 0))
+        decision = { type: "ESCALATE", category: "AT_CAPACITY", next: "ESCALATED", email: "HOLDING", reason: `${inv.vip ? "VIP guest" : "Guest"} accepted, but the venue is already at capacity.` };
+    }
+    await tx`update invitations set inbound_count = inbound_count + 1 where id = ${inv.id}`;
+    if (decision.type !== "IGNORE") await cancelInvitationJobs(tx, inv.id, ["SEND_REMINDER"]);
+
+    switch (decision.type) {
+      case "RSVP_YES":
+        await tx`update invitations set status = 'CONFIRMED', outcome_reason = 'Guest confirmed attendance', next_action = null, next_action_at = null where id = ${inv.id}`; break;
+      case "RSVP_NO":
+        await tx`update invitations set status = 'DECLINED', outcome_reason = 'Guest declined', next_action = null, next_action_at = null where id = ${inv.id}`; break;
+      case "ASK_CLARIFICATION":
+        await tx`update invitations set status = 'CLARIFICATION', clarification_count = clarification_count + 1, next_action = 'AWAIT_CLARIFICATION' where id = ${inv.id}`; break;
+      case "DECLINE_UNCLEAR":
+        await tx`update invitations set status = 'DECLINED', outcome_reason = 'RSVP still unclear after one clarification', next_action = null, next_action_at = null where id = ${inv.id}`; break;
+      case "ANSWER_QUESTION": {
+        await tx`update invitations set status = ${decision.next}, question_count = question_count + 1, next_action = 'AWAIT_RSVP' where id = ${inv.id}`;
+        // Actually pass the question to the host, as the reply to the guest says.
+        const [hm] = await tx`insert into email_messages (campaign_id, invitation_id, direction, kind, status, to_emails, subject, body_text, idempotency_key, allow_after_terminal)
+          values (${inv.campaign_id}, ${inv.id}, 'OUTBOUND', 'HOST_NOTICE', 'QUEUED', ${[inv.manager_email]}, ${`QUESTION [${inv.invite_code}]`},
+            ${`${inv.creator_name} (${inv.creator_email}) asked about ${inv.campaign_name}:\n\n> ${(classification.creator_question ?? text).split("\n").join("\n> ")}\n\nPlease reply to them directly.`},
+            ${`hostq:${messageId}`}, true) returning id`;
+        await enqueue(tx, { type: "SEND_EMAIL", campaignId: inv.campaign_id, invitationId: inv.id, messageId: hm.id, dedupeKey: `send:${hm.id}`, maxAttempts: 20 });
+        break;
+      }
+      case "OPT_OUT":
+        await tx`update invitations set status = 'DECLINED', outcome_reason = 'Guest asked not to be contacted again', next_action = null, next_action_at = null where id = ${inv.id}`;
+        await addDoNotContact(tx, inv.creator_email, inv.id, inv.campaign_id);
+        break;
+      case "ESCALATE":
+        await createEscalation(tx, inv.id, { category: decision.category, reason: decision.reason, creatorMessage: text, inboundMessageId: messageId,
+          ai: { intent: classification.intent, additional_terms: classification.additional_terms, summary: classification.reasoning_summary },
+          decisionRequired: RSVP_DECISION_REQUIRED[decision.category] ?? RSVP_DECISION_REQUIRED.TOO_MANY_TURNS });
+        break;
+      case "IGNORE": break;
+    }
+    if (decision.email && decision.next) {
+      const closing = ["CONFIRMED", "DECLINED", "ESCALATED"].includes(decision.next);
+      await queueCreatorEmail(tx, target, decision.email, inv.subject, eventTemplate(decision.email as EventEmailKind, brief),
+        { allowAfterTerminal: closing, idempotencyKey: `reply:${messageId}` });
+    }
+    await tx`insert into negotiation_events (invitation_id, inbound_message_id, event_type, from_status, to_status, details)
+      values (${inv.id}, ${messageId}, ${decision.type}, ${state.status}, ${decision.next ?? state.status},
+        ${JSON.stringify({ classification, decision: decision.type, seats_left: rstate.seatsLeft })}::text::jsonb)`;
+    await markProcessed(tx, decision.type === "IGNORE" ? "IGNORED" : "PROCESSED", { ...classification, decision: decision.type });
+    await audit(tx, { campaignId: inv.campaign_id, invitationId: inv.id, action: "agent.decision",
+      details: { intent: classification.intent, decision: decision.type, from: state.status, to: decision.next, rsvp: true } });
+    if (decision.next && isTerminal(decision.next as InvitationStatus))
+      await enqueue(tx, { type: "FINALIZE_CAMPAIGN", campaignId: inv.campaign_id, dedupeKey: `finalize:${inv.campaign_id}:${messageId}` });
+  });
+  return decision.type;
+}

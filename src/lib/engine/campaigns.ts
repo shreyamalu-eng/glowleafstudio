@@ -2,12 +2,12 @@ import "server-only";
 import { db } from "@/lib/db";
 import { sha256 } from "@/lib/crypto";
 import { validateWorkbook, type WorkbookValidation } from "@/lib/workbook/validate";
-import { creatorSubject, formatSummaryFee, SUMMARY_SUBJECT, templateBody } from "@/lib/negotiation/compose";
+import { creatorSubject, eventSubject, eventTemplate, formatSummaryFee, SUMMARY_SUBJECT, templateBody } from "@/lib/negotiation/compose";
 import { isTerminal, type InvitationStatus } from "@/lib/negotiation/types";
 import { mailbox, mailConfig, MailConfigError } from "@/lib/email/mailbox";
 import { audit, cancelInvitationJobs, enqueue, getSettings } from "./queue";
 import { queueCreatorEmail } from "./outbound";
-import { briefFor, loadInvitation } from "./processor";
+import { briefFor, eventBriefFor, loadInvitation } from "./processor";
 import { storeWorkbook } from "./storage";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -27,7 +27,8 @@ export async function createCampaignFromWorkbook(buf: Buffer, filename: string, 
   const name = validation.preview?.campaigns.join(" / ") || filename.replace(/\.(xlsx|xls)$/i, "") || "Untitled campaign";
   const path = await storeWorkbook(buf, filename, digest).catch(() => null);
 
-  const vjson = JSON.stringify({ ok: validation.ok, errors: validation.errors, warnings: validation.warnings, preview: validation.preview });
+  const vjson = JSON.stringify({ ok: validation.ok, kind: validation.kind, errors: validation.errors, warnings: validation.warnings, preview: validation.preview });
+  const ev = validation.kind === "EVENT" ? validation.event ?? null : null;
   if (!validation.ok) {
     // Persist the failed attempt for the audit trail; nothing else is created and nothing is sent.
     const [c] = await sql`insert into campaigns (name, status, workbook_filename, workbook_path, workbook_sha256, validation, created_by)
@@ -40,23 +41,27 @@ export async function createCampaignFromWorkbook(buf: Buffer, filename: string, 
   const emails = validation.creators.map((c) => c.email.trim().toLowerCase());
   const dnc = (await sql`select email_normalized from do_not_contact where email_normalized = any(${emails})`).map((r: any) => r.email_normalized as string);
   const campaignId = await sql.begin(async (tx: Sql) => {
+    // Event workbooks carry their own timings (reminder gap, RSVP window) and venue capacity.
     const [c] = await tx`insert into campaigns (name, status, workbook_filename, workbook_path, workbook_sha256, validation, created_by,
-        reminder_after_minutes, cutoff_minutes)
-      values (${name}, 'READY', ${filename}, ${path}, ${digest}, ${vjson}::text::jsonb, ${createdBy}, ${settings.reminder_after_minutes}, ${settings.cutoff_minutes})
+        reminder_after_minutes, cutoff_minutes, kind, event_ref, venue_capacity)
+      values (${ev ? ev.name : name}, 'READY', ${filename}, ${path}, ${digest}, ${vjson}::text::jsonb, ${createdBy},
+        ${ev ? ev.reminderGapMinutes : settings.reminder_after_minutes}, ${ev ? ev.rsvpWindowMinutes : settings.cutoff_minutes},
+        ${validation.kind}, ${ev?.eventId ?? null}, ${ev?.capacity ?? null})
       returning id`;
     const creatorIds = new Map<string, string>();
     for (const cr of validation.creators) {
-      const [row] = await tx`insert into creators (campaign_id, creator_ref, name, email, niche, standard_fee, max_fee)
-        values (${c.id}, ${cr.creatorRef}, ${cr.name}, ${cr.email}, ${cr.niche}, ${cr.standardFee}, ${cr.maxFee}) returning id`;
+      const [row] = await tx`insert into creators (campaign_id, creator_ref, name, email, niche, standard_fee, max_fee, vip)
+        values (${c.id}, ${cr.creatorRef}, ${cr.name}, ${cr.email}, ${cr.niche}, ${cr.standardFee}, ${cr.maxFee}, ${Boolean(cr.vip)}) returning id`;
       creatorIds.set(cr.creatorRef.toUpperCase(), row.id);
     }
     let order = 0;
     for (const iv of validation.invitations) {
       const cr = validation.creators.find((x) => x.creatorRef.toUpperCase() === iv.creatorRef.toUpperCase())!;
       await tx`insert into invitations (campaign_id, creator_id, invite_code, sort_order, campaign_name, product, deliverables, posting_deadline,
-          manager_email, standard_fee, max_fee, subject)
+          manager_email, standard_fee, max_fee, vip, subject)
         values (${c.id}, ${creatorIds.get(iv.creatorRef.toUpperCase())}, ${iv.inviteCode}, ${order++}, ${iv.campaign}, ${iv.product}, ${iv.deliverables},
-          ${iv.postingDeadline}, ${iv.managerEmail}, ${cr.standardFee}, ${cr.maxFee}, ${creatorSubject({ inviteCode: iv.inviteCode, campaign: iv.campaign })})`;
+          ${iv.postingDeadline}, ${iv.managerEmail}, ${cr.standardFee}, ${cr.maxFee}, ${Boolean(cr.vip)},
+          ${ev ? eventSubject(iv.inviteCode, ev.name) : creatorSubject({ inviteCode: iv.inviteCode, campaign: iv.campaign })})`;
     }
     await audit(tx, { campaignId: c.id, action: "campaign.created", details: { filename, invitations: validation.invitations.length, do_not_contact: dnc } });
     return c.id as string;
@@ -95,9 +100,13 @@ export async function launchCampaign(campaignId: string, actor = "manager") {
         await tx`insert into negotiation_events (invitation_id, event_type, from_status, to_status, details) values (${inv.id}, 'DO_NOT_CONTACT', 'READY', 'DECLINED', '{}'::jsonb)`;
         continue;
       }
-      const body = templateBody("INVITE", briefFor(inv, settings.sender_display_name), Number(inv.standard_fee));
+      const body = c.kind === "EVENT"
+        ? eventTemplate("INVITE", eventBriefFor(inv, { ...c, cutoff_at: cutoff }, settings.sender_display_name))
+        : templateBody("INVITE", briefFor(inv, settings.sender_display_name), Number(inv.standard_fee));
       await queueCreatorEmail(tx, { id: inv.id, campaign_id: campaignId, subject: inv.subject, creator_email: inv.creator_email },
-        "INVITE", inv.subject, body, { idempotencyKey: `invite:${inv.id}` });
+        "INVITE", inv.subject, body, { idempotencyKey: `invite:${inv.id}`,
+          // Event RSVPs: VIP guests are invited first; everyone else 20 seconds later.
+          runAt: c.kind === "EVENT" && !inv.vip ? new Date(Date.now() + 20_000) : undefined });
       await tx`update invitations set next_action = 'SEND_INVITE', next_action_at = now() where id = ${inv.id}`;
       queued++;
     }
@@ -112,7 +121,7 @@ export async function launchCampaign(campaignId: string, actor = "manager") {
 export async function handleReminder(invitationId: string) {
   const sql = db();
   await sql.begin(async (tx: Sql) => {
-    const [inv] = await tx`select i.*, c.name as creator_name, c.email as creator_email, cp.status as campaign_status, cp.cutoff_at,
+    const [inv] = await tx`select i.*, c.name as creator_name, c.email as creator_email, cp.status as campaign_status, cp.cutoff_at, cp.kind as campaign_kind,
         (select count(*)::int from email_messages m where m.invitation_id = i.id and m.direction = 'INBOUND' and m.kind in ('REPLY','OTHER_SENDER')) as replies,
         exists(select 1 from do_not_contact d where d.email_normalized = c.email_normalized) as dnc
       from invitations i join creators c on c.id = i.creator_id join campaigns cp on cp.id = i.campaign_id where i.id = ${invitationId} for update of i`;
@@ -121,7 +130,9 @@ export async function handleReminder(invitationId: string) {
       : inv.campaign_status !== "ACTIVE" ? `campaign ${inv.campaign_status}` : inv.dnc ? "do not contact" : new Date(inv.cutoff_at) <= new Date() ? "past cutoff" : null;
     if (skip) { await audit(tx, { campaignId: inv.campaign_id, invitationId, action: "reminder.skipped", details: { reason: skip } }); return; }
     const settings = await getSettings();
-    const body = templateBody("REMINDER", briefFor(inv, settings.sender_display_name), Number(inv.current_offer ?? inv.standard_fee));
+    const body = inv.campaign_kind === "EVENT"
+      ? eventTemplate("REMINDER", eventBriefFor(inv, { name: inv.campaign_name, cutoff_at: inv.cutoff_at }, settings.sender_display_name))
+      : templateBody("REMINDER", briefFor(inv, settings.sender_display_name), Number(inv.current_offer ?? inv.standard_fee));
     await tx`update invitations set reminder_count = reminder_count + 1, next_action = 'CUTOFF', next_action_at = ${inv.cutoff_at} where id = ${invitationId}`;
     await queueCreatorEmail(tx, { id: inv.id, campaign_id: inv.campaign_id, subject: inv.subject, creator_email: inv.creator_email },
       "REMINDER", inv.subject, body, { idempotencyKey: `reminder:${invitationId}` });
@@ -225,6 +236,8 @@ export async function decideEscalation(escalationId: string, decision: ManagerDe
       throw new LaunchError("This creator has opted out of contact; the negotiation cannot be resumed.");
     const brief = briefFor(inv, settings.sender_display_name);
     const offer = Number(inv.current_offer ?? inv.standard_fee);
+    const isEvent = inv.campaign_kind === "EVENT";
+    const ebrief = eventBriefFor(inv, { name: inv.cp_name, cutoff_at: inv.cutoff_at }, settings.sender_display_name);
     await tx`insert into manager_decisions (escalation_id, decision, notes, decided_by) values (${escalationId}, ${decision}, ${notes || null}, ${decidedBy})`;
     await tx`update escalations set status = 'RESOLVED', resolved_at = now() where id = ${escalationId}`;
     const target = { id: inv.id, campaign_id: inv.campaign_id, subject: inv.subject, creator_email: inv.creator_email };
@@ -233,13 +246,17 @@ export async function decideEscalation(escalationId: string, decision: ManagerDe
         ? `Thanks for your patience. Our brand manager has reviewed your request${notes ? `: ${notes}` : " and is happy to go ahead on that basis."}`
         : `Thanks for your patience. Our brand manager has reviewed your request and unfortunately we can't accommodate it for this campaign${notes ? ` (${notes})` : ""}. Our offer for the original brief still stands.`;
       await tx`update invitations set status = 'AWAITING_RESPONSE', outcome_reason = null, next_action = 'AWAIT_CONFIRMATION' where id = ${inv.id}`;
-      await queueCreatorEmail(tx, target, "MANAGER_UPDATE", inv.subject, templateBody("MANAGER_UPDATE", brief, offer, { note }), { idempotencyKey: `decision:${escalationId}` });
+      await queueCreatorEmail(tx, target, isEvent ? "HOST_UPDATE" : "MANAGER_UPDATE", inv.subject,
+        isEvent ? eventTemplate("HOST_UPDATE", ebrief, { note: decision === "APPROVE_TERMS"
+          ? `Thanks for your patience. Our host has looked at your request${notes ? `: ${notes}` : " and is happy to go ahead."}`
+          : `Thanks for your patience. Our host has looked at your request and unfortunately we can't accommodate it${notes ? ` (${notes})` : ""}. You're still very welcome to join.` })
+          : templateBody("MANAGER_UPDATE", brief, offer, { note }), { idempotencyKey: `decision:${escalationId}` });
       const ms = Math.max(new Date(inv.cutoff_at).getTime() - Date.now(), settings.cutoff_minutes * 60_000);
       await enqueue(tx, { type: "INVITATION_TIMEOUT", campaignId: inv.campaign_id, invitationId: inv.id, runAt: new Date(Date.now() + ms), dedupeKey: `timeout:${escalationId}` });
     } else if (inv.status === "ESCALATED" && decision === "CLOSE_DECLINED") {
       await tx`update invitations set status = 'DECLINED', outcome_reason = 'Closed by manager after escalation' where id = ${inv.id}`;
       if (!dnc) await queueCreatorEmail(tx, target, "DECLINE_ACK", inv.subject,
-        templateBody("CLOSE_UNCLEAR", brief, null), { allowAfterTerminal: true, idempotencyKey: `decision:${escalationId}` });
+        isEvent ? eventTemplate("CLOSE_UNCLEAR", ebrief) : templateBody("CLOSE_UNCLEAR", brief, null), { allowAfterTerminal: true, idempotencyKey: `decision:${escalationId}` });
     }
     await tx`insert into negotiation_events (invitation_id, event_type, from_status, to_status, details)
       values (${inv.id}, ${`MANAGER_${decision}`}, ${inv.status}, (select status from invitations where id = ${inv.id}), ${JSON.stringify({ notes })}::text::jsonb)`;

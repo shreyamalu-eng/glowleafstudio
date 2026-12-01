@@ -120,3 +120,50 @@ export function validateDraft(kind: CreatorEmailKind, draft: string, permittedFe
   if (/https?:\/\//i.test(t)) return "draft contains links";
   return null;
 }
+
+/* ======================= Event RSVP emails (Guests + Event workbooks) ======================= */
+
+export interface EventBrief {
+  inviteCode: string;
+  guestName: string;
+  eventName: string;
+  rsvpBy: Date | null; // when the RSVP window closes
+  senderName: string;
+}
+
+export type EventEmailKind = "INVITE" | "REMINDER" | "RSVP_CONFIRMED" | "RSVP_DECLINED" | "CLARIFICATION" | "CLOSE_UNCLEAR" | "ANSWER_QUESTION" | "HOLDING" | "HOST_UPDATE";
+
+export const eventSubject = (inviteCode: string, eventName: string) => `[${inviteCode}] Invitation: ${eventName}`.replace(/[\r\n]+/g, " ");
+
+const rsvpTime = (d: Date | null) =>
+  d ? d.toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" }) + " IST" : "soon";
+
+export function eventTemplate(kind: EventEmailKind, b: EventBrief, extra?: { note?: string }): string {
+  const hi = `Hi ${firstName(b.guestName)},\n\n`;
+  const sign = `\n\nThanks,\n${b.senderName.trim()}`;
+  switch (kind) {
+    case "INVITE":
+      return hi + `I'd love to have you at ${b.eventName}.\n\n` +
+        `Could you let me know if you'll be joining? Just reply "Yes, I'll attend" or "No, I can't make it". ` +
+        `Please reply by ${rsvpTime(b.rsvpBy)} so we can hold your seat.` + sign;
+    case "REMINDER":
+      return hi + `Just checking you saw my invitation to ${b.eventName}. ` +
+        `Could you reply "Yes, I'll attend" or "No, I can't make it" by ${rsvpTime(b.rsvpBy)}?` + sign;
+    case "RSVP_CONFIRMED":
+      return hi + `Wonderful, you're confirmed for ${b.eventName}. Your seat is held, and we'll share the details closer to the date.` + sign;
+    case "RSVP_DECLINED":
+      return hi + `Thanks for letting me know, we'll miss you at ${b.eventName}. Hope to see you at the next one.` + sign;
+    case "CLARIFICATION":
+      return hi + `Thanks for your reply. Just so I get it right: will you be attending ${b.eventName}? ` +
+        `Please reply "Yes, I'll attend" or "No, I can't make it".` + sign;
+    case "CLOSE_UNCLEAR":
+      return hi + `Thanks for getting back to me. As I couldn't confirm your RSVP for ${b.eventName}, I've marked you as not attending for now.` + sign;
+    case "ANSWER_QUESTION":
+      return hi + `Good question. I've passed it to our host, who'll get back to you. ` +
+        `In the meantime, could you let me know if you'll be attending ${b.eventName}? A quick "Yes, I'll attend" or "No, I can't make it" is perfect.` + sign;
+    case "HOLDING":
+      return hi + `Thanks for your reply. I've passed it to our host, who will get back to you directly.` + sign;
+    case "HOST_UPDATE":
+      return hi + `${extra?.note ?? ""}\n\nCould you confirm whether you'll be attending ${b.eventName}? Just reply "Yes, I'll attend" or "No, I can't make it".` + sign;
+  }
+}
