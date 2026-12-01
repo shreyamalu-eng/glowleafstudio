@@ -1,8 +1,7 @@
 import "server-only";
 import { db } from "@/lib/db";
 import { env } from "@/lib/env";
-import { buildRawMessage, formatAddress, headerMap, replyAddressFor } from "@/lib/gmail/mime";
-import { GmailApiError, GmailAuthError, getActiveAccount, gmail, gmailApi } from "@/lib/gmail/client";
+import { EmailApiError, EmailConfigError, replyAddressFor, resend, senderConfig } from "@/lib/email/resend";
 import { acquireLease, audit, enqueue, getSettings, InvitationBusy, releaseLease } from "./queue";
 import { createEscalation } from "./escalations";
 import { isTerminal, type InvitationStatus } from "@/lib/negotiation/types";
@@ -28,7 +27,7 @@ export async function queueCreatorEmail(sql: Sql, inv: { id: string; campaign_id
 
 export class SendBlocked extends Error {}
 
-/** Sends one queued message via the Gmail API. Idempotent: safe to call repeatedly for the same message. */
+/** Sends one queued message via the Resend API. Idempotent: safe to call repeatedly for the same message. */
 export async function sendQueuedMessage(messageId: string): Promise<"sent" | "cancelled" | "noop"> {
   const sql = db();
   // Creator emails hold the invitation lease for the whole guard → send → record sequence, so a concurrent
@@ -48,7 +47,7 @@ export async function sendQueuedMessage(messageId: string): Promise<"sent" | "ca
 async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "noop"> {
   const sql = db();
   const [m] = await sql`
-    select m.*, i.status as inv_status, i.thread_id as inv_thread, i.reply_token, i.invite_code, c.email as creator_email, cp.status as campaign_status
+    select m.*, i.status as inv_status, i.reply_token, i.invite_code, c.email as creator_email, cp.status as campaign_status
     from email_messages m
     left join invitations i on i.id = m.invitation_id
     left join creators c on c.id = i.creator_id
@@ -76,26 +75,13 @@ async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "no
     if (m.kind === "REMINDER" && m.inv_status !== "CONTACTED") return cancel(`Reminder no longer applicable (status ${m.inv_status})`);
   }
 
-  const acct = await getActiveAccount();
-  if (!acct) throw new GmailAuthError("No Gmail account connected. Connect Gmail in Settings.");
-  if (acct.status === "REAUTH_REQUIRED") throw new GmailAuthError("Gmail needs to be reconnected in Settings.");
+  const sender = senderConfig(); // throws EmailConfigError (retried) if not configured
+  const settings = await getSettings();
 
-  // ---- crash recovery: a previous attempt may have reached Gmail before we recorded it ----
-  if (m.status === "SENDING" && m.rfc_message_id) {
-    const found = await gmailApi.list(acct, `rfc822msgid:${m.rfc_message_id.replace(/[<>]/g, "")} in:sent`);
-    const hit = found.messages?.[0];
-    if (hit) {
-      await markAccepted(sql, m, hit.id, hit.threadId, m.rfc_message_id, acct.email, acct.email);
-      return "sent";
-    }
-  }
-
-  // ---- threading: same Gmail thread; In-Reply-To the latest message in the conversation ----
-  let threadId: string | null = null;
+  // ---- threading: reply to the creator's latest message (or our previous one) ----
   let inReplyTo: string | null = null;
   let references: string | null = null;
   if (isCreatorMail && m.invitation_id) {
-    threadId = m.inv_thread ?? null;
     const chain = await sql`select rfc_message_id from email_messages where invitation_id = ${m.invitation_id}
       and rfc_message_id is not null and kind not in ('ESCALATION','SUMMARY') and status in ('ACCEPTED','RECEIVED','PROCESSED','IGNORED')
       order by coalesce(sent_at, received_at, created_at)`;
@@ -105,51 +91,44 @@ async function sendLocked(messageId: string): Promise<"sent" | "cancelled" | "no
       references = [...new Set([ids[0], ...ids.slice(-9)])].join(" ");
     }
   }
+  const replyTo = isCreatorMail && m.reply_token ? replyAddressFor(m.reply_token) : sender.from;
 
-  const settings = await getSettings();
-  const replyTo = isCreatorMail && m.reply_token ? replyAddressFor(acct.email, m.reply_token) : acct.email;
-  const rfcId = m.rfc_message_id ?? `<${crypto.randomUUID()}.glowleaf@${acct.email.split("@")[1] ?? "glowleaf.local"}>`;
-  const raw = buildRawMessage({
-    from: formatAddress(acct.email, settings.sender_display_name),
-    to: m.to_emails,
-    replyTo,
-    subject: m.subject,
-    body: m.body_text,
-    messageId: rfcId,
-    inReplyTo, references,
-    extraHeaders: m.invite_code ? { "X-Glowleaf-Invite": m.invite_code } : {},
-  });
-
-  await sql`update email_messages set status = 'SENDING', attempts = attempts + 1, rfc_message_id = ${rfcId}, from_email = ${acct.email},
+  await sql`update email_messages set status = 'SENDING', attempts = attempts + 1, from_email = ${sender.from},
     in_reply_to = ${inReplyTo}, references_header = ${references} where id = ${messageId}`;
   try {
-    const res = await gmailApi.send(acct, raw, threadId);
-    // Read back the Message-ID Gmail actually stored, so creators' In-Reply-To headers always match.
-    let storedRfc = rfcId;
-    try {
-      const meta = await gmail<{ payload?: { headers?: { name: string; value: string }[] } }>(acct, `messages/${res.id}`, { query: { format: "metadata", metadataHeaders: "Message-ID" } });
-      storedRfc = headerMap(meta.payload as any)["message-id"] ?? rfcId;
-    } catch { /* keep generated id */ }
-    await markAccepted(sql, m, res.id, res.threadId, storedRfc, acct.email, replyTo);
+    // The idempotency key is stable per message, so a retry after a crash returns the same email instead of a duplicate.
+    const res = await resend.send({
+      from: `${settings.sender_display_name.replace(/["<>]/g, "")} <${sender.from}>`,
+      to: m.to_emails, subject: m.subject, text: m.body_text, replyTo, inReplyTo, references,
+      idempotencyKey: `glowleaf-msg-${messageId}`,
+      headers: m.invite_code ? { "X-Glowleaf-Invite": m.invite_code } : {},
+      tags: [{ name: "kind", value: String(m.kind).toLowerCase() }],
+    });
+    // Read back the RFC Message-ID Resend assigned, so creators' In-Reply-To headers can be matched.
+    let rfc: string | null = null;
+    for (let i = 0; i < 3 && !rfc; i++) {
+      try { rfc = (await resend.getSent(res.id)).message_id ?? null; } catch { /* retry */ }
+      if (!rfc) await new Promise((r) => setTimeout(r, 400));
+    }
+    await markAccepted(sql, m, res.id, rfc, sender.from, replyTo);
     return "sent";
   } catch (e) {
     const err = e as Error;
-    const retryable = e instanceof GmailAuthError || (e instanceof GmailApiError && e.retryable);
+    const retryable = e instanceof EmailConfigError || (e instanceof EmailApiError && e.retryable);
     await sql`update email_messages set status = 'FAILED', error = ${err.message.slice(0, 1000)} where id = ${messageId}`;
     await audit(sql, { campaignId: m.campaign_id, invitationId: m.invitation_id, action: "email.send_failed", details: { kind: m.kind, error: err.message, retryable } });
     throw e;
   }
 }
 
-async function markAccepted(sql: Sql, m: any, providerId: string, threadId: string, rfcId: string, sender: string, replyTo: string) {
+async function markAccepted(sql: Sql, m: any, providerId: string, rfcId: string | null, sender: string, replyTo: string) {
   const settings = await getSettings();
   await sql.begin(async (tx: Sql) => {
-    await tx`update email_messages set status = 'ACCEPTED', provider_message_id = ${providerId}, thread_id = ${threadId},
-      rfc_message_id = ${rfcId}, from_email = ${sender}, sent_at = now(), error = null where id = ${m.id}`;
+    await tx`update email_messages set status = 'ACCEPTED', provider_message_id = ${providerId}, rfc_message_id = ${rfcId},
+      from_email = ${sender}, sent_at = now(), error = null where id = ${m.id}`;
     if (CREATOR_KINDS.includes(m.kind) && m.invitation_id) {
-      await tx`update invitations set thread_id = coalesce(thread_id, ${threadId}),
-        root_rfc_message_id = coalesce(root_rfc_message_id, ${rfcId}), last_rfc_message_id = ${rfcId}, last_outbound_at = now()
-        where id = ${m.invitation_id}`;
+      await tx`update invitations set root_rfc_message_id = coalesce(root_rfc_message_id, ${rfcId}), last_rfc_message_id = coalesce(${rfcId}, last_rfc_message_id),
+        last_outbound_at = now() where id = ${m.invitation_id}`;
       if (m.kind === "INVITE") {
         const [inv] = await tx`update invitations set status = 'CONTACTED', contacted_at = now(), current_offer = standard_fee,
           next_action = 'REMINDER', next_action_at = now() + make_interval(mins => ${settings.reminder_after_minutes})
@@ -165,7 +144,7 @@ async function markAccepted(sql: Sql, m: any, providerId: string, threadId: stri
     }
     if (m.kind === "SUMMARY") await tx`update campaigns set status = 'COMPLETED', completed_at = now() where id = ${m.campaign_id}`;
     await audit(tx, { campaignId: m.campaign_id, invitationId: m.invitation_id, action: "email.accepted",
-      details: { kind: m.kind, to: m.to_emails, provider_message_id: providerId, thread_id: threadId, reply_to: replyTo } });
+      details: { kind: m.kind, to: m.to_emails, provider_message_id: providerId, reply_to: replyTo } });
   });
 }
 
